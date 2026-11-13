@@ -1,0 +1,55 @@
+'use strict';
+const path = require('node:path');
+const express = require('express');
+const { openDb } = require('./db');
+const { createProviders } = require('./providers');
+const { TradingService } = require('./services/trading');
+const { WalletService } = require('./services/wallet');
+const { AutoInvestService } = require('./services/autoinvest');
+const { apiRouter } = require('./routes/api');
+const { errorHandler } = require('./lib/errors');
+const { securityHeaders, csrfGuard } = require('./lib/http');
+const { hashPassword } = require('./lib/auth');
+
+function ensureAdmin(db, config) {
+  const { email, password } = config.admin;
+  if (!email || !password) return;
+  if (db.prepare('SELECT 1 FROM users WHERE email = ?').get(email)) return;
+  db.prepare("INSERT INTO users (email, name, password_hash, role) VALUES (?, 'Administrator', ?, 'admin')").run(email.toLowerCase(), hashPassword(password));
+  if (!config.quiet) console.log(`[setup] Created admin account ${email}`);
+}
+
+function createApp(config) {
+  const db = openDb(config.dbPath);
+  ensureAdmin(db, config);
+
+  const { market, broker, payments } = createProviders(config);
+  const trading = new TradingService({ db, market, broker, config });
+  const wallet = new WalletService({ db, payments, config });
+  const autoInvest = new AutoInvestService({ db, trading, config });
+
+  const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', 'loopback');
+  app.use(securityHeaders);
+  app.get('/healthz', (_req, res) => res.json({ ok: true }));
+  app.use('/api', (req, res, next) => (req.path.startsWith('/webhooks/') ? next() : express.json({ limit: '20kb' })(req, res, next)));
+  app.use('/api', csrfGuard);
+  app.use('/api', apiRouter({ db, config, market, trading, wallet, autoInvest, payments }));
+  app.use(express.static(path.join(__dirname, '..', 'public'), { index: 'index.html', maxAge: config.isProd ? '1h' : 0 }));
+  app.use(errorHandler);
+
+  const start = () => {
+    market.start();
+    autoInvest.start();
+  };
+  const stop = () => {
+    market.stop();
+    autoInvest.stop();
+    db.close();
+  };
+
+  return { app, db, market, trading, wallet, autoInvest, start, stop };
+}
+
+module.exports = { createApp };

@@ -1,0 +1,32 @@
+# Render Blueprint: New -> Blueprint -> pick this repo. Fill the "sync: false" values in the dashboard.
+services:
+  - type: web
+    name: vision-trade
+    runtime: node
+    plan: starter            # a persistent disk needs a paid instance
+    buildCommand: npm ci --omit=dev
+    startCommand: npm start
+    healthCheckPath: /healthz
+    disk:
+      name: data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: "22"
+      - key: DB_PATH
+        value: /var/data/vision.db
+      - key: JWT_SECRET
+        generateValue: true
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      - key: MAIN_SITE_URL
+        sync: false
