@@ -34,7 +34,7 @@ async function api(method, path, body) {
     credentials: 'same-origin',
   });
   const data = await res.json().catch(() => ({}));
-  if (res.status === 401 && path !== '/auth/login') {
+  if (res.status === 401 && path !== '/auth/login' && state.user) {
     state.user = null;
     location.hash = '#/login';
   }
@@ -102,6 +102,7 @@ async function renderAuth(mode) {
     <div class="banner">Demo platform — all balances and trades use simulated funds and simulated prices.</div>
     <div class="auth">
       <div class="card">
+        <a href="#/" class="small lp-back">← Home</a>
         <div class="brand">${LOGO}<span>Vision Trade</span></div>
         <p>${isLogin ? 'Sign in to your account' : 'Create your trading account'}</p>
         ${showShared ? html`
@@ -164,7 +165,7 @@ function renderShell(active) {
   $('#logout').onclick = async () => {
     await api('POST', '/auth/logout').catch(() => {});
     state.user = null;
-    location.hash = '#/login';
+    location.hash = '#/';
   };
   return $('#main');
 }
@@ -670,19 +671,294 @@ views.admin = async (main) => {
   return {};
 };
 
+// ---------- public landing page (shown at / to signed-out visitors) ----------
+const CLASS_INFO = {
+  crypto: { label: 'Crypto', blurb: 'Bitcoin, Ethereum, Solana and XRP, around the clock.', icon: '<path d="M9 7h5a3 3 0 0 1 0 6H9zm0 6h6a3 3 0 0 1 0 6H9zM11 4v3m0 12v3m3-18v3m0 12v3" />' },
+  forex: { label: 'Forex', blurb: 'Major currency pairs against the US dollar, with tight spreads.', icon: '<path d="M4 8h13l-3-3m6 11H7l3 3" />' },
+  stocks: { label: 'Stocks', blurb: 'Leading US companies, in fractional shares from $1.', icon: '<path d="M4 19V5m0 14h16M8 15l4-4 3 3 5-6" />' },
+  commodities: { label: 'Commodities', blurb: 'Gold, silver and crude oil, quoted in USD.', icon: '<path d="M6 10h12l2 9H4zM9 10V7a3 3 0 0 1 6 0v3" />' },
+};
+const icon = (paths) => raw(`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`);
+
+function sparkline(points, up) {
+  if (!points || points.length < 2) return '';
+  const ps = points.map((p) => p.p);
+  const min = Math.min(...ps), max = Math.max(...ps), span = max - min || 1;
+  const d = ps.map((p, i) => `${i ? 'L' : 'M'}${((i / (ps.length - 1)) * 100).toFixed(1)},${(28 - ((p - min) / span) * 26 - 1).toFixed(1)}`).join('');
+  return raw(`<svg class="lp-spark ${up ? 'up' : 'down'}" viewBox="0 0 100 28" preserveAspectRatio="none" aria-hidden="true"><path d="${d}"/></svg>`);
+}
+
+const downsample = (arr, n) => (arr.length <= n ? arr : Array.from({ length: n }, (_, i) => arr[Math.floor((i * (arr.length - 1)) / (n - 1))]));
+
+async function renderLanding() {
+  const cfg = await loadConfig();
+  const { instruments } = await api('GET', '/instruments');
+  state.instruments = instruments;
+  const histories = Object.fromEntries(
+    await Promise.all(instruments.map(async (i) => [i.symbol, downsample((await api('GET', `/instruments/${encodeURIComponent(i.symbol)}/history`)).history, 60)]))
+  );
+
+  const signUpUrl = cfg.localSignup ? '#/register' : cfg.mainSiteUrl ? `${cfg.mainSiteUrl}/account.html?next=trade&mode=register` : '#/login';
+  const byClass = (c) => instruments.filter((i) => i.assetClass === c);
+  const classes = Object.keys(CLASS_INFO);
+  const heroSymbols = ['BTC-USD', 'EUR/USD', 'NVDA', 'XAU/USD'].filter((s) => instruments.some((i) => i.symbol === s));
+  let heroSym = heroSymbols[0];
+  let mktFilter = 'all';
+  const pct = (bps) => `${(bps / 100).toFixed(bps % 10 ? 3 : 2).replace(/0+$/, '').replace(/\.$/, '')}%`;
+  const feeRange = (c) => {
+    const fees = byClass(c).map((i) => i.feeBps);
+    const lo = Math.min(...fees), hi = Math.max(...fees);
+    return lo === 0 && hi === 0 ? 'No commission' : lo === hi ? `${pct(lo)} commission` : `${pct(lo)}–${pct(hi)}`;
+  };
+  const spreadFrom = (c) => pct(Math.min(...byClass(c).map((i) => i.spreadBps)));
+
+  const marketRows = () =>
+    instruments
+      .filter((i) => mktFilter === 'all' || i.assetClass === mktFilter)
+      .map((i) => {
+        const q = state.quotes.get(i.symbol) || i;
+        const h = histories[i.symbol] || [];
+        const up = h.length ? q.mid >= h[0].p : true;
+        return html`<a class="lp-row" href="${symHash(i.symbol)}" data-sym="${i.symbol}">
+          <span class="lp-row-name"><strong>${i.symbol}</strong><span class="muted small">${i.name}</span></span>
+          <span class="lp-row-spark">${sparkline(h, up)}</span>
+          <span class="num lp-row-price" data-lp-price="${i.symbol}">${fmt.price(q.mid, i.symbol)}</span>
+          <span class="num lp-row-chg ${up ? 'up' : 'down'}" data-lp-chg="${i.symbol}">${h.length ? fmt.pct(((q.mid - h[0].p) / h[0].p) * 100) : ''}</span>
+          <span class="lp-row-cta">Trade →</span>
+        </a>`;
+      });
+
+  const FAQ = [
+    ['Is real money involved?', 'Not yet. Vision Trade currently runs in demo mode: deposits, prices and trades are simulated so you can learn how everything works without risking anything. We will announce clearly before real-money accounts open.'],
+    ['What can I trade?', `${instruments.length} instruments across crypto, forex, stocks and commodities, all priced in US dollars from one cash balance.`],
+    ['How much do I need to start?', 'Orders start from $1, and you can buy fractions of a share or coin. Enter a dollar amount and we work out the quantity.'],
+    ['What does it cost?', 'Each market has a small bid/ask spread. Crypto and commodities also carry a commission; stocks and forex have none. You always see the estimated cost before you confirm.'],
+    ['How do withdrawals work?', 'Request a withdrawal from your wallet. The amount is set aside straight away, and our team reviews each request before it is paid out. You can cancel while it is pending.'],
+    ['Is this investment advice?', 'No. Vision Trade does not give recommendations. You decide what to buy or sell, and prices can go down as well as up.'],
+  ];
+
+  document.getElementById('app').innerHTML = html`
+    <div class="banner">Demo mode: simulated funds and prices. No real money is moved.</div>
+    <div class="lp">
+      <header class="lp-nav">
+        <a class="brand" href="#/">${LOGO}<span>Vision Trade</span></a>
+        <nav class="lp-links" aria-label="Main">
+          <a href="#markets">Markets</a><a href="#how">How it works</a><a href="#pricing">Pricing</a><a href="#security">Security</a><a href="#faq">FAQ</a>
+        </nav>
+        <div class="row">
+          <a href="#/login" class="lp-signin">Sign in</a>
+          <a href="${signUpUrl}"><button class="primary">Get started</button></a>
+        </div>
+      </header>
+
+      <section class="lp-hero">
+        <div class="lp-hero-copy">
+          <span class="lp-eyebrow">Crypto · Forex · Stocks · Commodities</span>
+          <h1>Trade global markets <span class="lp-accent">from one account.</span></h1>
+          <p class="lp-lead">${instruments.length} markets with live prices, orders from $1, fractional quantities, and the full cost shown before you confirm.</p>
+          <div class="row wrap lp-ctas">
+            <a href="${signUpUrl}"><button class="primary lp-big">Create free account</button></a>
+            <a href="#markets"><button class="lp-big">Explore markets</button></a>
+          </div>
+          <ul class="lp-points">
+            <li>${icon('<path d="M20 6 9 17l-5-5"/>')} Practise with demo funds first</li>
+            <li>${icon('<path d="M20 6 9 17l-5-5"/>')} Market, limit &amp; recurring orders</li>
+            <li>${icon('<path d="M20 6 9 17l-5-5"/>')} Withdrawals reviewed by people</li>
+          </ul>
+        </div>
+        <div class="lp-hero-card card" aria-label="Live market preview">
+          <div class="lp-hero-tabs" role="tablist">${heroSymbols.map((s) => html`<button role="tab" data-hero="${s}" class="${s === heroSym ? 'on' : ''}">${s}</button>`)}</div>
+          <div class="row lp-hero-head">
+            <div><div class="muted small" id="lpHeroName"></div><div class="price-big num" id="lpHeroPx"></div></div>
+            <div class="spacer"></div>
+            <span class="lp-live"><span class="lp-dot"></span>Live</span>
+          </div>
+          <div class="lp-hero-chart"><canvas class="chart" id="lpChart"></canvas></div>
+          <div class="lp-hero-trade">
+            <div class="summary"><div><span class="muted">Bid</span><span class="num" id="lpBid"></span></div><div><span class="muted">Ask</span><span class="num" id="lpAsk"></span></div></div>
+            <a href="${signUpUrl}"><button class="buy block">Buy</button></a>
+            <a href="${signUpUrl}"><button class="sell block">Sell</button></a>
+          </div>
+        </div>
+      </section>
+
+      <div class="lp-ticker" aria-hidden="true"><div class="lp-ticker-track">${[0, 1].map(() =>
+        instruments.map((i) => html`<span class="lp-tick"><strong>${i.symbol}</strong> <span class="num" data-lp-tick="${i.symbol}">${fmt.price(i.mid, i.symbol)}</span></span>`)
+      )}</div></div>
+
+      <section class="lp-section" id="markets">
+        <div class="lp-head"><span class="lp-eyebrow">Markets</span><h2>Live prices across four asset classes</h2>
+          <p class="muted">Every price below is streaming now. Pick a market to start trading it.</p></div>
+        <div class="tabs">${['all', ...classes].map((c) => html`<button data-lpf="${c}" class="${c === mktFilter ? 'on' : ''}">${c === 'all' ? 'All' : CLASS_INFO[c].label}</button>`)}</div>
+        <div class="card lp-table" id="lpMarkets"></div>
+      </section>
+
+      <section class="lp-section">
+        <div class="lp-grid4">${classes.map((c) => html`
+          <div class="card lp-class">
+            <div class="lp-icon">${icon(CLASS_INFO[c].icon)}</div>
+            <h3>${CLASS_INFO[c].label}</h3>
+            <p class="muted">${CLASS_INFO[c].blurb}</p>
+            <div class="small"><span class="num">${byClass(c).length}</span> markets · ${feeRange(c)}</div>
+          </div>`)}</div>
+      </section>
+
+      <section class="lp-section" id="how">
+        <div class="lp-head"><span class="lp-eyebrow">How it works</span><h2>From sign-up to first trade in minutes</h2></div>
+        <ol class="lp-steps">
+          <li class="card"><span class="lp-step">1</span><h3>Create your account</h3><p class="muted">Sign up with your email. One account works across Vision Enterprise.</p></li>
+          <li class="card"><span class="lp-step">2</span><h3>Add funds</h3><p class="muted">Top up your wallet. In demo mode, funds are simulated and credited instantly.</p></li>
+          <li class="card"><span class="lp-step">3</span><h3>Place your first trade</h3><p class="muted">Buy by dollar amount or quantity, set a limit price, or schedule recurring buys.</p></li>
+        </ol>
+      </section>
+
+      <section class="lp-section">
+        <div class="lp-head"><span class="lp-eyebrow">Features</span><h2>Built for clear, controlled trading</h2></div>
+        <div class="lp-grid3">${[
+          ['<path d="M4 12h16M12 4v16"/>', 'Fractional orders', 'Invest from $1 in any market. Enter dollars and we calculate the quantity.'],
+          ['<path d="M3 12h4l3 8 4-16 3 8h4"/>', 'Market & limit orders', 'Buy now at the live price, or set your price and let the order fill automatically.'],
+          ['<path d="M12 8v4l3 2M21 12a9 9 0 1 1-9-9"/>', 'Auto-invest', 'Recurring buys hourly, daily, weekly or monthly. Pause or stop any time.'],
+          ['<path d="M4 19V5m0 14h16M8 15l4-4 3 3 5-6"/>', 'Live portfolio', 'See equity, holdings, and realised and unrealised profit or loss in real time.'],
+          ['<path d="M9 7h6m-6 4h6m-6 4h4M6 3h12v18H6z"/>', 'Full statement', 'Every deposit, trade, fee and withdrawal is recorded in your transaction history.'],
+          ['<path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6z"/>', 'Reviewed withdrawals', 'Withdrawals are held and checked by our team before payout, to protect your account.'],
+        ].map(([ic, t, d]) => html`<div class="lp-feature"><div class="lp-icon">${icon(ic)}</div><div><h3>${t}</h3><p class="muted">${d}</p></div></div>`)}</div>
+      </section>
+
+      <section class="lp-section" id="pricing">
+        <div class="lp-head"><span class="lp-eyebrow">Pricing</span><h2>Simple, visible costs</h2>
+          <p class="muted">No account fees and no deposit fees. You pay the market spread, plus a commission on crypto and commodities. The estimated total is always shown before you confirm.</p></div>
+        <div class="card lp-pricing table-wrap"><table>
+          <thead><tr><th>Asset class</th><th>Markets</th><th>Commission</th><th>Spread from</th><th>Minimum order</th></tr></thead>
+          <tbody>${classes.map((c) => html`<tr><td><strong>${CLASS_INFO[c].label}</strong></td><td class="num">${byClass(c).length}</td><td>${feeRange(c)}</td><td class="num">${spreadFrom(c)}</td><td class="num">$1</td></tr>`)}</tbody>
+        </table></div>
+      </section>
+
+      <section class="lp-section lp-security" id="security">
+        <div class="lp-head"><span class="lp-eyebrow">Security</span><h2>Your account, protected</h2></div>
+        <div class="lp-grid3">${[
+          ['Secure sign-in', 'Passwords are never stored in plain text, and sessions use secure, HTTP-only cookies.'],
+          ['Every cent accounted for', 'Balances come from an append-only ledger. Funds for open orders and withdrawals are held separately until settled.'],
+          ['Human-reviewed withdrawals', 'Each withdrawal is checked by our team before payout, and every admin action is logged.'],
+        ].map(([t, d]) => html`<div class="lp-feature"><div class="lp-icon">${icon('<path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6z"/><path d="m9 12 2 2 4-4"/>')}</div><div><h3>${t}</h3><p class="muted">${d}</p></div></div>`)}</div>
+        <p class="lp-note small">Vision Trade is currently a demonstration platform and does not hold client money. Before real-money trading opens, we will publish our licensing and the regulated partners who hold client funds.</p>
+      </section>
+
+      <section class="lp-section" id="faq">
+        <div class="lp-head"><span class="lp-eyebrow">FAQ</span><h2>Common questions</h2></div>
+        <div class="lp-faq">${FAQ.map(([q, a]) => html`<details class="card"><summary>${q}</summary><p class="muted">${a}</p></details>`)}</div>
+      </section>
+
+      <section class="lp-cta card">
+        <div><h2>Start with demo funds today</h2><p class="muted">Open an account, add simulated funds and place your first trade in a few minutes.</p></div>
+        <a href="${signUpUrl}"><button class="primary lp-big">Create free account</button></a>
+      </section>
+
+      <footer class="lp-footer">
+        <div class="lp-footer-top">
+          <div class="brand">${LOGO}<span>Vision Trade</span></div>
+          <nav class="lp-links" aria-label="Footer"><a href="#markets">Markets</a><a href="#pricing">Pricing</a><a href="#security">Security</a><a href="#faq">FAQ</a><a href="#/login">Sign in</a>${cfg.mainSiteUrl ? html`<a href="${cfg.mainSiteUrl}">Vision Enterprise</a>` : ''}</nav>
+        </div>
+        <p class="small muted"><strong>Risk warning:</strong> Trading and investing involve risk. The value of investments can go down as well as up, and you may get back less than you put in. Crypto assets are highly volatile. Past performance is not a reliable indicator of future results. Nothing on this site is investment advice.</p>
+        <p class="small muted">Vision Trade currently operates in demo mode with simulated prices and funds. Prices shown are for illustration and are not live market data.</p>
+        <p class="small muted">© ${new Date().getFullYear()} Vision Enterprise.</p>
+      </footer>
+    </div>`.s;
+
+  // markets table
+  const drawMarkets = () => {
+    $('#lpMarkets').innerHTML = html`${marketRows()}`.s;
+  };
+  drawMarkets();
+  $$('[data-lpf]').forEach((b) => (b.onclick = () => {
+    mktFilter = b.dataset.lpf;
+    $$('[data-lpf]').forEach((x) => x.classList.toggle('on', x === b));
+    drawMarkets();
+  }));
+  // in-page anchors (the app uses hash routing, so scroll manually)
+  $$('a[href^="#"]:not([href^="#/"])').forEach((a) => (a.onclick = (e) => {
+    e.preventDefault();
+    document.getElementById(a.getAttribute('href').slice(1))?.scrollIntoView({ behavior: 'smooth' });
+  }));
+
+  // hero chart
+  const canvas = $('#lpChart');
+  let heroPoints = [];
+  const loadHero = async (sym) => {
+    heroSym = sym;
+    $$('[data-hero]').forEach((b) => b.classList.toggle('on', b.dataset.hero === sym));
+    heroPoints = (await api('GET', `/instruments/${encodeURIComponent(sym)}/history`)).history.slice(-240);
+    paintHero(state.quotes.get(sym) || instruments.find((i) => i.symbol === sym));
+  };
+  const paintHero = (q) => {
+    const inst = instruments.find((i) => i.symbol === heroSym);
+    $('#lpHeroName').textContent = `${inst.symbol} · ${inst.name}`;
+    $('#lpHeroPx').textContent = fmt.price(q.mid, heroSym);
+    $('#lpBid').textContent = fmt.price(q.bid, heroSym);
+    $('#lpAsk').textContent = fmt.price(q.ask, heroSym);
+    drawChart(canvas, heroPoints, heroSym);
+  };
+  $$('[data-hero]').forEach((b) => (b.onclick = () => loadHero(b.dataset.hero)));
+  await loadHero(heroSym);
+  const onResize = () => drawChart(canvas, heroPoints, heroSym);
+  window.addEventListener('resize', onResize);
+
+  connectPrices();
+  state.view = {
+    onTick(quotes) {
+      for (const q of quotes) {
+        $$(`[data-lp-tick="${CSS.escape(q.symbol)}"]`).forEach((el) => (el.textContent = fmt.price(q.mid, q.symbol)));
+        const px = document.querySelector(`[data-lp-price="${CSS.escape(q.symbol)}"]`);
+        if (px) {
+          px.textContent = fmt.price(q.mid, q.symbol);
+          const h = histories[q.symbol];
+          const chg = document.querySelector(`[data-lp-chg="${CSS.escape(q.symbol)}"]`);
+          if (h?.length && chg) {
+            const p = ((q.mid - h[0].p) / h[0].p) * 100;
+            chg.textContent = fmt.pct(p);
+            chg.className = `num lp-row-chg ${p >= 0 ? 'up' : 'down'}`;
+          }
+        }
+        if (q.symbol === heroSym) {
+          heroPoints.push({ t: q.ts, p: q.mid });
+          if (heroPoints.length > 240) heroPoints.shift();
+          paintHero(q);
+        }
+      }
+    },
+    unmount: () => window.removeEventListener('resize', onResize),
+  };
+}
+
 // ---------- router ----------
+async function fetchMe() {
+  try {
+    const res = await fetch('/api/auth/me', { credentials: 'same-origin' });
+    return res.ok ? (await res.json()).user : null;
+  } catch {
+    return null;
+  }
+}
+
 async function router() {
-  const [, name = 'dashboard', ...rest] = location.hash.replace(/^#/, '').split('/');
+  const [name = '', ...rest] = location.hash.replace(/^#\/?/, '').split('/');
   state.view?.unmount?.();
   state.view = null;
+  window.scrollTo(0, 0);
 
   if (name === 'login' || name === 'register') {
     if (state.user) { location.hash = '#/dashboard'; return; }
     return renderAuth(name);
   }
+  if (!state.user) state.user = await fetchMe();
   if (!state.user) {
-    try { state.user = (await api('GET', '/auth/me')).user; } catch { location.hash = '#/login'; return; }
+    if (name === '' || name === 'home') {
+      try { await renderLanding(); } catch (err) { console.error(err); location.hash = '#/login'; }
+      return;
+    }
+    location.hash = '#/login';
+    return;
   }
+  if (name === '' || name === 'home') { location.hash = '#/dashboard'; return; }
   connectPrices();
   await loadConfig();
   const key = views[name] ? name : 'dashboard';

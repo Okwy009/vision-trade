@@ -30,7 +30,7 @@ function createApp(config) {
 
   const app = express();
   app.disable('x-powered-by');
-  app.set('trust proxy', 'loopback');
+  app.set('trust proxy', config.isProd ? 1 : 'loopback'); // behind Render's proxy in production
   app.use(securityHeaders);
   app.get('/healthz', (_req, res) => res.json({ ok: true }));
   app.use('/api', (req, res, next) => (req.path.startsWith('/webhooks/') ? next() : express.json({ limit: '20kb' })(req, res, next)));

@@ -258,11 +258,11 @@ class TradingService {
   }
 
   instruments() {
-    return INSTRUMENTS.map(({ symbol, name, assetClass, feeBps, qtyDecimals }) => {
+    return INSTRUMENTS.map(({ symbol, name, assetClass, feeBps, spreadBps, qtyDecimals }) => {
       const q = this.market.getQuote(symbol);
       const hist = this.market.getHistory(symbol);
       const open = hist[0]?.p ?? q?.mid;
-      return { symbol, name, assetClass, feeBps, qtyDecimals, bid: q?.bid, ask: q?.ask, mid: q?.mid, changePct: open ? ((q.mid - open) / open) * 100 : 0 };
+      return { symbol, name, assetClass, feeBps, spreadBps, qtyDecimals, bid: q?.bid, ask: q?.ask, mid: q?.mid, changePct: open ? ((q.mid - open) / open) * 100 : 0 };
     });
   }
 }
