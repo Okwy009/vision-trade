@@ -30,6 +30,10 @@ function buildConfig(overrides = {}) {
     isProd,
     port: Number(env.PORT || 3000),
     dbPath: env.DB_PATH || path.join(__dirname, '..', 'data', 'vision.db'),
+    // Set DATABASE_URL to use PostgreSQL (e.g. Supabase) instead of the local SQLite file.
+    databaseUrl: env.DATABASE_URL || '',
+    databaseSsl: env.DATABASE_SSL === 'false' ? false : true,
+    supportEmail: env.SUPPORT_EMAIL || '',
     jwtSecret,
     sessionHours: Number(env.SESSION_HOURS || 12),
     cookieSecure: isProd || env.COOKIE_SECURE === 'true',

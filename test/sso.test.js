@@ -2,8 +2,7 @@
 const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
-const { buildConfig } = require('../src/config');
-const { createApp } = require('../src/app');
+const { makeApp } = require('./helpers');
 
 // Fake Supabase: GET /auth/v1/user answers for known tokens only.
 const TOKENS = {
@@ -24,8 +23,7 @@ before(async () => {
   });
   await new Promise((r) => fake.listen(0, r));
 
-  ctx = createApp(
-    buildConfig({
+  ctx = await makeApp({
       quiet: true,
       dbPath: ':memory:',
       jwtSecret: 'sso-secret',
@@ -33,16 +31,15 @@ before(async () => {
       mainSiteUrl: 'https://neodrive.example',
       supabase: { url: `http://127.0.0.1:${fake.address().port}`, anonKey: 'anon-key' },
       admin: { email: 'admin@test.local', password: 'adminpass1' },
-    })
-  );
+    });
   await new Promise((r) => (server = ctx.app.listen(0, r)));
   base = `http://127.0.0.1:${server.address().port}/api`;
 });
 
-after(() => {
+after(async () => {
   server.close();
   fake.close();
-  ctx.stop();
+  await ctx.stop();
 });
 
 async function call(method, path, body, cookie) {
@@ -56,7 +53,7 @@ async function call(method, path, body, cookie) {
 
 test('config exposes shared login', async () => {
   const r = await call('GET', '/config');
-  assert.deepEqual(r.body, { sharedLogin: true, mainSiteUrl: 'https://neodrive.example', localSignup: false });
+  assert.deepEqual(r.body, { sharedLogin: true, mainSiteUrl: 'https://neodrive.example', localSignup: false, supportEmail: null });
 });
 
 test('valid Supabase token creates and then reuses one trading account', async () => {
@@ -85,7 +82,7 @@ test('Supabase users cannot use password login, and local sign-up is off', async
 });
 
 test('existing local account is linked only when Supabase has verified the email', async () => {
-  ctx.db.prepare("INSERT INTO users (email, name, password_hash) VALUES ('local@example.com', 'Local', 'scrypt$x$y')").run();
+  await ctx.db.run("INSERT INTO users (email, name, password_hash) VALUES ('local@example.com', 'Local', 'scrypt$x$y')");
   assert.equal((await call('POST', '/auth/supabase', { accessToken: 'tok-unconfirmed-xxxxxxxxxxx' })).status, 409);
   const r = await call('POST', '/auth/supabase', { accessToken: 'tok-confirmed-xxxxxxxxxxxxx' });
   assert.equal(r.status, 200);
@@ -94,6 +91,6 @@ test('existing local account is linked only when Supabase has verified the email
 });
 
 test('suspended users are blocked', async () => {
-  ctx.db.prepare("UPDATE users SET status = 'suspended' WHERE supabase_id = 'uuid-ada'").run();
+  await ctx.db.run("UPDATE users SET status = 'suspended' WHERE supabase_id = 'uuid-ada'");
   assert.equal((await call('POST', '/auth/supabase', { accessToken: 'tok-ada-xxxxxxxxxxxxxxxxxxxx' })).status, 403);
 });

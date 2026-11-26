@@ -1,31 +1,29 @@
 'use strict';
 const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
-const { buildConfig } = require('../src/config');
-const { createApp } = require('../src/app');
+const { makeApp } = require('./helpers');
 
 let ctx;
 let server;
 let base;
 
 before(async () => {
-  const config = buildConfig({
+  ctx = await makeApp({
     quiet: true,
     dbPath: ':memory:',
     jwtSecret: 'test-secret',
     sim: { seed: 42, volMultiplier: 1 },
     admin: { email: 'admin@test.local', password: 'adminpass1' },
   });
-  ctx = createApp(config);
   await new Promise((resolve) => {
     server = ctx.app.listen(0, resolve);
   });
   base = `http://127.0.0.1:${server.address().port}/api`;
 });
 
-after(() => {
+after(async () => {
   server.close();
-  ctx.stop();
+  await ctx.stop();
 });
 
 function client() {
@@ -127,6 +125,7 @@ test('limit orders hold funds, fill on price move, and cancel cleanly', async ()
 
   // Price drops through the limit -> fills, hold released
   ctx.market.setPrice('ETH-USD', q.mid * 0.85);
+  await new Promise((res) => setTimeout(res, 300)); // matching runs asynchronously on each tick
   r = await api('GET', '/orders?status=filled');
   assert.ok(r.body.orders.some((o) => o.id === orderId));
   w = (await api('GET', '/wallet')).body.balances;
@@ -171,14 +170,26 @@ test('rejects bad input, unauthenticated and cross-origin requests', async () =>
   assert.equal(res2.status, 403);
 });
 
-test('ledger always reconciles with positions and orders', () => {
-  const rows = ctx.db.prepare("SELECT user_id, account, SUM(amount_cents) AS s FROM ledger_entries GROUP BY user_id, account").all();
+test('ledger always reconciles with positions and orders', async () => {
+  const rows = await ctx.db.all('SELECT user_id, account, SUM(amount_cents) AS s FROM ledger_entries GROUP BY user_id, account');
   for (const row of rows) assert.ok(Number(row.s) >= 0, `negative ${row.account} balance for user ${row.user_id}`);
   // Held cash equals open buy-order holds + pending withdrawals
-  for (const { id } of ctx.db.prepare('SELECT id FROM users').all()) {
-    const held = Number(ctx.db.prepare("SELECT COALESCE(SUM(amount_cents),0) AS s FROM ledger_entries WHERE user_id=? AND account='held'").get(id).s);
-    const orderHolds = Number(ctx.db.prepare("SELECT COALESCE(SUM(hold_cents),0) AS s FROM orders WHERE user_id=? AND status='open'").get(id).s);
-    const wd = Number(ctx.db.prepare("SELECT COALESCE(SUM(amount_cents),0) AS s FROM withdrawals WHERE user_id=? AND status='pending'").get(id).s);
+  for (const { id } of await ctx.db.all('SELECT id FROM users')) {
+    const held = Number((await ctx.db.get("SELECT COALESCE(SUM(amount_cents),0) AS s FROM ledger_entries WHERE user_id=? AND account='held'", [id])).s);
+    const orderHolds = Number((await ctx.db.get("SELECT COALESCE(SUM(hold_cents),0) AS s FROM orders WHERE user_id=? AND status='open'", [id])).s);
+    const wd = Number((await ctx.db.get("SELECT COALESCE(SUM(amount_cents),0) AS s FROM withdrawals WHERE user_id=? AND status='pending'", [id])).s);
     assert.equal(held, orderHolds + wd);
   }
+});
+
+test('concurrent orders cannot overspend the same balance', async () => {
+  const api = client();
+  await api('POST', '/auth/register', { email: 'race@example.com', name: 'Race', password: 'password123' });
+  await api('POST', '/wallet/deposits', { amount: 1000 });
+  // Ten simultaneous $300 buys against $1,000: at most three can succeed.
+  const results = await Promise.all(Array.from({ length: 10 }, () => api('POST', '/orders', { symbol: 'AAPL', side: 'buy', type: 'market', amount: 300 })));
+  const ok = results.filter((r) => r.status === 201).length;
+  assert.equal(ok, 3);
+  const w = (await api('GET', '/wallet')).body.balances;
+  assert.ok(w.cashCents >= 0 && w.cashCents < 30_000, `cash ${w.cashCents}`);
 });

@@ -1,4 +1,5 @@
 // Vision Trade — single-page frontend (no build step).
+import { LEARN, LEGAL, COMPANY } from './content.js';
 // All dynamic text goes through html`` which escapes interpolated values.
 
 const state = { user: null, quotes: new Map(), instruments: [], view: null, sse: null };
@@ -112,6 +113,7 @@ async function renderAuth(mode) {
           ${isLogin ? '' : html`<div class="field"><label>Full name</label><input name="name" required maxlength="80" autocomplete="name"></div>`}
           <div class="field"><label>Email</label><input name="email" type="email" required autocomplete="email"></div>
           <div class="field"><label>Password</label><input name="password" type="password" required minlength="${isLogin ? 1 : 8}" autocomplete="${isLogin ? 'current-password' : 'new-password'}"></div>
+          ${isLogin ? '' : html`<p class="small muted">By creating an account you agree to our <a href="#/legal/terms">Terms of Service</a> and <a href="#/legal/privacy">Privacy Policy</a>, and confirm you have read the <a href="#/legal/risk">Risk Disclosure</a>.</p>`}
           <div class="field"><button class="${showShared ? '' : 'primary '}block" type="submit">${isLogin ? 'Sign in' : 'Create account'}</button></div>
           <div class="err" id="authErr"></div>
         </form>
@@ -140,9 +142,12 @@ async function renderAuth(mode) {
 const NAV = [
   ['dashboard', 'Dashboard'],
   ['markets', 'Markets'],
+  ['portfolios', 'Invest'],
   ['orders', 'Orders'],
   ['wallet', 'Wallet'],
   ['invest', 'Auto-invest'],
+  ['learn', 'Learn'],
+  ['support', 'Support'],
 ];
 
 function renderShell(active) {
@@ -158,6 +163,7 @@ function renderShell(active) {
           <div>${state.user.name}</div>
           <div>${state.user.email}</div>
           <button class="link small" id="logout">Sign out</button>
+          <div class="legal-links small"><a href="#/legal/terms">Terms</a><a href="#/legal/privacy">Privacy</a><a href="#/legal/risk">Risk</a></div>
         </div>
       </aside>
       <main class="main" id="main"></main>
@@ -182,7 +188,8 @@ views.dashboard = async (main) => {
         <div class="card stat"><div class="label">Total equity</div><div class="value num">${fmt.usd(p.equityCents)}</div></div>
         <div class="card stat"><div class="label">Available cash</div><div class="value num">${fmt.usd(p.cashCents)}</div>
           ${p.heldCents ? html`<div class="small muted">${fmt.usd(p.heldCents)} on hold</div>` : ''}</div>
-        <div class="card stat"><div class="label">Invested</div><div class="value num">${fmt.usd(p.investedCents)}</div></div>
+        <div class="card stat"><div class="label">Invested</div><div class="value num">${fmt.usd(p.investedCents + p.plansCents)}</div>
+          <div class="small muted">${fmt.usd(p.plansCents)} in portfolios · <a href="#/portfolios">${p.tier.name} tier</a></div></div>
         <div class="card stat"><div class="label">All-time P&amp;L</div><div class="value num ${fmt.cls(p.totalPnlCents)}">${fmt.signedUsd(p.totalPnlCents)}</div>
           <div class="small muted">vs ${fmt.usd(p.netDepositsCents)} net deposits</div></div>
       </div>
@@ -397,7 +404,7 @@ views.trade = async (main, symbol) => {
       notional = val; qty = price ? val / (price * (ticket.side === 'buy' ? 1 + inst.feeBps / 1e4 : 1)) : 0;
       qty = Math.floor(qty / step) * step; notional = qty * price;
     } else { qty = val; notional = qty * price; }
-    const fee = (notional * inst.feeBps) / 1e4;
+    const fee = (notional * inst.feeBps * (pf.tier?.feeMultiplier ?? 1)) / 1e4;
     return { qty, notional, fee, price };
   }
 
@@ -436,7 +443,7 @@ views.trade = async (main, symbol) => {
     $('#est', main).innerHTML = html`
       <div><span class="muted">${ticket.type === 'limit' ? 'Limit price' : 'Est. price'}</span><span class="num">${fmt.price(e.price, symbol)}</span></div>
       <div><span class="muted">Quantity</span><span class="num">${fmt.qty(+e.qty.toFixed(8))}</span></div>
-      <div><span class="muted">Commission</span><span class="num">${inst.feeBps ? usdFmt.format(e.fee) : 'None (spread)'}</span></div>
+      <div><span class="muted">Commission${pf.tier?.feeDiscountPct ? ` (${pf.tier.feeDiscountPct}% off)` : ''}</span><span class="num">${inst.feeBps && e.fee ? usdFmt.format(e.fee) : 'None (spread)'}</span></div>
       <div><strong>${ticket.side === 'buy' ? 'Est. cost' : 'Est. proceeds'}</strong><strong class="num">${usdFmt.format(total)}</strong></div>`.s;
   }
 
@@ -634,19 +641,35 @@ views.invest = async (main) => {
 views.admin = async (main) => {
   if (state.user.role !== 'admin') { location.hash = '#/dashboard'; return {}; }
   const load = async () => {
-    const [o, { withdrawals }, { users }] = await Promise.all([api('GET', '/admin/overview'), api('GET', '/admin/withdrawals'), api('GET', '/admin/users')]);
+    const [o, { withdrawals }, { users }, an, { tickets }] = await Promise.all([
+      api('GET', '/admin/overview'), api('GET', '/admin/withdrawals'), api('GET', '/admin/users'), api('GET', '/admin/analytics?days=30'), api('GET', '/admin/support'),
+    ]);
+    const sum = (k) => an.series.reduce((t, d) => t + d[k], 0);
     main.innerHTML = html`
       <div class="top"><h1>Admin</h1></div>
       <div class="grid cols-4">
         <div class="card stat"><div class="label">Users</div><div class="value num">${o.users}</div></div>
         <div class="card stat"><div class="label">Pending withdrawals</div><div class="value num">${o.pendingWithdrawals}</div><div class="small muted">${fmt.usd(o.pendingWithdrawalCents)}</div></div>
         <div class="card stat"><div class="label">Total deposits</div><div class="value num">${fmt.usd(o.totalDepositsCents)}</div></div>
-        <div class="card stat"><div class="label">Orders today</div><div class="value num">${o.ordersToday}</div></div>
+        <div class="card stat"><div class="label">Orders today</div><div class="value num">${o.ordersToday}</div><div class="small muted">${fmt.usd(o.investedCents)} in portfolios</div></div>
       </div>
+      <div class="card">
+        <div class="row"><h2>Last 30 days</h2><span class="spacer"></span><span class="small muted">Page counts only: no cookies, no IP addresses</span></div>
+        <div class="an-grid">${[['views', 'Page views'], ['signups', 'Sign-ups'], ['deposits', 'Deposits'], ['orders', 'Orders'], ['investments', 'New investments']].map(([k, label]) => html`
+          <div class="an-tile"><div class="label small muted">${label}</div><div class="value num">${sum(k).toLocaleString()}</div>${barChart(an.series, k, label)}</div>`)}</div>
+        ${an.topPages.length ? html`<div class="small muted an-top">Top pages: ${an.topPages.map((p, i) => html`${i ? ' · ' : ''}<span>${p.page} <strong>${p.views}</strong></span>`)}</div>` : ''}
+      </div>
+      <div class="card"><div class="row"><h2>Support inbox</h2>${o.openTickets ? html`<span class="badge open">${o.openTickets} open</span>` : ''}</div>${
+        tickets.length
+          ? html`<div class="tickets">${tickets.map((t) => html`<details class="ticket"><summary><strong>${t.reference}</strong> <span class="badge">${t.topic}</span> ${t.name} <span class="muted small">&lt;${t.email}&gt; · ${fmt.date(t.createdAt)}</span></summary>
+              <p class="ticket-msg">${t.message}</p>
+              <div class="row"><a href="mailto:${t.email}?subject=${encodeURIComponent(`Re: ${t.reference} ${t.topic}`)}"><button class="small primary">Reply by email</button></a><button class="small" data-close-ticket="${t.id}">Mark resolved</button></div></details>`)}</div>`
+          : html`<div class="empty">No open messages.</div>`
+      }</div>
       <div class="card"><h2>Withdrawal requests</h2>${
         withdrawals.length
-          ? html`<div class="table-wrap"><table><thead><tr><th>ID</th><th>User</th><th class="right">Amount</th><th>Destination</th><th>Requested</th><th>Status</th><th></th></tr></thead><tbody>${withdrawals.map(
-              (w) => html`<tr><td>#${w.id}</td><td>${w.email}</td><td class="right num">${fmt.usd(w.amountCents)}</td><td>${w.destination}</td><td class="small muted">${fmt.date(w.createdAt)}</td><td>${badge(w.status)}</td>
+          ? html`<div class="table-wrap"><table><thead><tr><th>ID</th><th>User</th><th>Tier</th><th class="right">Amount</th><th>Destination</th><th>Requested</th><th>Status</th><th></th></tr></thead><tbody>${withdrawals.map(
+              (w) => html`<tr><td>#${w.id}</td><td>${w.email}</td><td>${w.tier ? tierBadge(w.tier) : ''}</td><td class="right num">${fmt.usd(w.amountCents)}</td><td>${w.destination}</td><td class="small muted">${fmt.date(w.createdAt)}</td><td>${badge(w.status)}</td>
                 <td class="right">${w.status === 'pending' ? html`<button class="small buy" data-approve="${w.id}">Approve</button> <button class="small" data-reject="${w.id}">Reject</button>` : html`<span class="small muted">${w.reviewNote || ''}</span>`}</td></tr>`
             )}</tbody></table></div>`
           : html`<div class="empty">No withdrawal requests.</div>`
@@ -666,9 +689,294 @@ views.admin = async (main) => {
     $$('[data-user]', main).forEach((b) => (b.onclick = async () => {
       try { await api('PATCH', `/admin/users/${b.dataset.user}`, { status: b.dataset.to }); load(); } catch (err) { toast(err.message, true); }
     }));
+    $$('[data-close-ticket]', main).forEach((b) => (b.onclick = async () => {
+      try { await api('PATCH', `/admin/support/${b.dataset.closeTicket}`, { status: 'closed' }); toast('Marked resolved'); load(); } catch (err) { toast(err.message, true); }
+    }));
   };
   await load();
   return {};
+};
+
+// ---------- Public content pages: Learn, Legal, Support ----------
+function renderBlocks(blocks) {
+  return html`${blocks.map(([type, content]) => {
+    if (type === 'h') return html`<h2>${content}</h2>`;
+    if (type === 'p') return html`<p>${content}</p>`;
+    if (type === 'ul') return html`<ul>${content.map((li) => html`<li>${li}</li>`)}</ul>`;
+    if (type === 'note') return html`<div class="doc-note">${content}</div>`;
+    if (type === 'dl') return html`<dl class="doc-dl">${content.map(([t, d]) => html`<dt>${t}</dt><dd>${d}</dd>`)}</dl>`;
+    return '';
+  })}`;
+}
+
+const LEGAL_LINKS = [['legal/terms', 'Terms of Service'], ['legal/privacy', 'Privacy Policy'], ['legal/risk', 'Risk Disclosure']];
+
+function siteFooter(cfg) {
+  return html`
+    <footer class="lp-footer">
+      <div class="lp-footer-top">
+        <a class="brand" href="#/">${LOGO}<span>Vision Trade</span></a>
+        <nav class="lp-links" aria-label="Footer">
+          <a href="#/learn">Learn</a><a href="#/support">Support</a>${LEGAL_LINKS.map(([k, label]) => html`<a href="#/${k}">${label}</a>`)}
+          ${cfg?.mainSiteUrl ? html`<a href="${cfg.mainSiteUrl}">Vision Enterprise</a>` : ''}
+        </nav>
+      </div>
+      <p class="small muted"><strong>Risk warning:</strong> Trading and investing involve risk. The value of investments can go down as well as up, and you may get back less than you put in. Crypto assets are highly volatile. Past performance is not a reliable indicator of future results. Nothing on this site is investment advice. <a href="#/legal/risk">Read the full risk disclosure</a>.</p>
+      <p class="small muted">Vision Trade currently operates in demo mode with simulated prices and funds. Prices shown are for illustration and are not live market data.</p>
+      <p class="small muted">© ${new Date().getFullYear()} Vision Enterprise.</p>
+    </footer>`;
+}
+
+// Public pages use the site header/footer when signed out, and the app shell when signed in.
+async function renderPublicPage(navKey, title, bodyFn) {
+  const cfg = await loadConfig();
+  if (state.user) {
+    const main = renderShell(navKey);
+    main.innerHTML = html`<div class="doc-wrap">${bodyFn()}</div>`.s;
+    return main;
+  }
+  document.getElementById('app').innerHTML = html`
+    <div class="banner">Demo mode: simulated funds and prices. No real money is moved.</div>
+    <div class="lp">
+      <header class="lp-nav">
+        <a class="brand" href="#/">${LOGO}<span>Vision Trade</span></a>
+        <nav class="lp-links" aria-label="Main"><a href="#/">Home</a><a href="#/learn">Learn</a><a href="#/support">Support</a></nav>
+        <div class="row"><a href="#/login" class="lp-signin">Sign in</a></div>
+      </header>
+      <main class="doc-wrap" id="pubMain">${bodyFn()}</main>
+      ${siteFooter(cfg)}
+    </div>`.s;
+  document.title = `${title} · Vision Trade`;
+  return $('#pubMain');
+}
+
+const views_learn = async (rest) => {
+  const article = rest ? LEARN.find((a) => a.slug === rest) : null;
+  if (rest && !article) { location.hash = '#/learn'; return {}; }
+  if (!article) {
+    await renderPublicPage('learn', 'Learn', () => html`
+      <span class="lp-eyebrow">Learn</span>
+      <h1>Learn the basics</h1>
+      <p class="lead muted">Short, plain-English guides to trading, investing and staying safe. Start at the top if you're new.</p>
+      <div class="learn-grid">${LEARN.map((a, i) => html`
+        <a class="card learn-card" href="#/learn/${a.slug}">
+          <div class="row small muted"><span>${i + 1}</span><span class="badge">${a.level}</span><span class="spacer"></span><span>${a.minutes} min read</span></div>
+          <h3>${a.title}</h3>
+          <p class="small muted">${a.summary}</p>
+          <span class="small accent">Read →</span>
+        </a>`)}</div>`);
+    return {};
+  }
+  const idx = LEARN.indexOf(article);
+  const next = LEARN[idx + 1];
+  const prev = LEARN[idx - 1];
+  await renderPublicPage('learn', article.title, () => html`
+    <a href="#/learn" class="small">← All guides</a>
+    <article class="doc">
+      <div class="row small muted"><span class="badge">${article.level}</span><span>${article.minutes} min read</span></div>
+      <h1>${article.title}</h1>
+      <p class="lead muted">${article.summary}</p>
+      ${renderBlocks(article.body)}
+    </article>
+    <div class="row wrap doc-nav">
+      ${prev ? html`<a class="card" href="#/learn/${prev.slug}"><span class="small muted">← Previous</span><strong>${prev.title}</strong></a>` : html`<span></span>`}
+      <span class="spacer"></span>
+      ${next ? html`<a class="card right" href="#/learn/${next.slug}"><span class="small muted">Next →</span><strong>${next.title}</strong></a>` : ''}
+    </div>`);
+  return {};
+};
+
+const views_legal = async (rest) => {
+  const doc = LEGAL[rest];
+  if (!doc) { location.hash = '#/legal/terms'; return {}; }
+  await renderPublicPage('legal', doc.title, () => html`
+    <div class="row wrap tabs">${LEGAL_LINKS.map(([k, label]) => html`<a href="#/${k}"><button class="${k === `legal/${rest}` ? 'on' : ''}">${label}</button></a>`)}</div>
+    <article class="doc">
+      <h1>${doc.title}</h1>
+      <p class="small muted">Effective: ${COMPANY.effective}</p>
+      ${renderBlocks(doc.body)}
+    </article>`);
+  return {};
+};
+
+const views_support = async () => {
+  const { topics, email } = await api('GET', '/support/topics');
+  const main = await renderPublicPage('support', 'Support', () => html`
+    <span class="lp-eyebrow">Support</span>
+    <h1>How can we help?</h1>
+    <p class="lead muted">Send us a message and we'll reply by email${email ? html`, or write to <a href="mailto:${email}">${email}</a>` : ''}. We aim to answer within two business days.</p>
+    <div class="support-grid">
+      <form class="card" id="supportForm">
+        <div class="field"><label>Your name</label><input name="name" required maxlength="80" value="${state.user?.name || ''}"></div>
+        <div class="field"><label>Email</label><input name="email" type="email" required value="${state.user?.email || ''}"></div>
+        <div class="field"><label>Topic</label><select name="topic">${topics.map((t) => html`<option>${t}</option>`)}</select></div>
+        <div class="field"><label>Message</label><textarea name="message" rows="6" required minlength="10" maxlength="4000" placeholder="Tell us what happened, and include any order or withdrawal number."></textarea></div>
+        <div class="field"><button class="primary" type="submit">Send message</button></div>
+        <p class="small muted">Never include your password. We will never ask for it.</p>
+      </form>
+      <div class="stack">
+        <div class="card"><h3>Quick answers</h3><ul class="small">
+          <li><a href="#/learn/getting-started">Getting started</a></li>
+          <li><a href="#/learn/how-prices-work">Why my buy price is higher than the sell price</a></li>
+          <li><a href="#/learn/order-types">Why my limit order hasn't filled</a></li>
+          <li><a href="#/learn/portfolios-and-tiers">How investment plans and tiers work</a></li>
+        </ul></div>
+        <div class="card"><h3>Withdrawals</h3><p class="small muted">Withdrawals are reviewed by our team before payout. Higher investment tiers are reviewed first. You can cancel a pending withdrawal from your Wallet.</p></div>
+      </div>
+    </div>`);
+  const form = $('#supportForm', main.closest('body'));
+  onSubmit(form, async (d) => {
+    const { ticket } = await api('POST', '/support', d);
+    form.innerHTML = html`<h3>Message sent</h3><p>Thanks, ${d.name}. Your reference is <strong>${ticket.reference}</strong>. We'll reply to ${d.email}.</p>`.s;
+  });
+  return {};
+};
+
+// Privacy-friendly analytics: one count per page view, no identifiers.
+function trackView(page) {
+  try {
+    fetch('/api/analytics/view', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ page }), keepalive: true, credentials: 'same-origin' }).catch(() => {});
+  } catch {}
+}
+
+function barChart(series, key, label) {
+  const max = Math.max(1, ...series.map((d) => d[key]));
+  const w = 100 / series.length;
+  const bars = series.map((d, i) => {
+    const h = (d[key] / max) * 60;
+    return `<rect x="${(i * w + w * 0.15).toFixed(2)}" y="${(64 - h).toFixed(2)}" width="${(w * 0.7).toFixed(2)}" height="${Math.max(h, d[key] ? 1 : 0).toFixed(2)}" rx="0.6"><title>${d.day}: ${d[key]} ${label}</title></rect>`;
+  });
+  return raw(`<svg class="mini-bars" viewBox="0 0 100 66" preserveAspectRatio="none" role="img" aria-label="${esc(label)} per day">${bars.join('')}</svg>`);
+}
+
+// ---------- Investment plans (portfolios + tiers) ----------
+const ASSET_COLORS = { crypto: '#f59e0b', forex: '#60a5fa', stocks: '#a78bfa', commodities: '#fbbf24' };
+const SYMBOL_COLORS = {};
+const PALETTE = ['#14b8a6', '#60a5fa', '#a78bfa', '#f59e0b', '#f472b6', '#22c55e', '#fbbf24', '#38bdf8', '#fb7185'];
+const colorFor = (symbol) => (SYMBOL_COLORS[symbol] ??= PALETTE[Object.keys(SYMBOL_COLORS).length % PALETTE.length]);
+
+function allocationBar(holdings) {
+  let x = 0;
+  const rects = holdings.map((h) => {
+    const w = h.weight ?? h.weightPct;
+    const r = `<rect x="${x.toFixed(2)}" y="0" width="${Math.max(w - 0.4, 0).toFixed(2)}" height="10" rx="2" fill="${colorFor(h.symbol)}"><title>${esc(h.symbol)} ${w.toFixed(0)}%</title></rect>`;
+    x += w;
+    return r;
+  });
+  return raw(`<svg class="pl-bar" viewBox="0 0 100 10" preserveAspectRatio="none" aria-hidden="true">${rects.join('')}</svg>`);
+}
+const legend = (holdings) => html`<ul class="pl-legend">${holdings.map((h) => html`<li><span class="pl-swatch" data-c="${colorFor(h.symbol)}"></span>${h.symbol}<span class="muted num">${(h.weight ?? h.weightPct).toFixed(0)}%</span></li>`)}</ul>`;
+const riskDots = (n) => html`<span class="pl-risk" title="Risk ${n} of 4">${[1, 2, 3, 4].map((i) => html`<span class="${i <= n ? 'on' : ''}"></span>`)}</span>`;
+const tierBadge = (name) => html`<span class="tier-badge tier-${name.toLowerCase()}">${name}</span>`;
+// CSP forbids inline styles, so swatch colours are applied from data attributes after render.
+const paintSwatches = (root) => $$('[data-c]', root).forEach((el) => (el.style.background = el.dataset.c));
+const usdRange = (t) => (t.maxCents ? `${fmt.usd(t.minCents).replace('.00', '')} – ${fmt.usd(t.maxCents - 1).replace('.00', '').replace(/99$/, '99')}` : `${fmt.usd(t.minCents).replace('.00', '')}+`);
+
+views.portfolios = async (main) => {
+  const catalog = await api('GET', '/invest/catalog');
+  const load = async () => {
+    const o = await api('GET', '/invest');
+    const rank = (id) => catalog.tiers.findIndex((t) => t.id === id);
+    const myRank = rank(o.tier.id);
+    const progress = o.nextTier ? Math.min(100, (o.investedCents / o.nextTier.minCents) * 100) : 100;
+
+    main.innerHTML = html`
+      <div class="top"><h1>Invest</h1>${tierBadge(o.tier.name)}<div class="spacer"></div><a href="#/wallet"><button>Add funds</button></a></div>
+      <div class="grid cols-4">
+        <div class="card stat"><div class="label">Your tier</div><div class="value">${o.tier.name}</div>
+          <div class="small muted">${o.tier.feeDiscountPct ? `${o.tier.feeDiscountPct}% off commission` : 'Standard commission'}</div></div>
+        <div class="card stat"><div class="label">Invested</div><div class="value num">${fmt.usd(o.investedCents)}</div></div>
+        <div class="card stat"><div class="label">Current value</div><div class="value num">${fmt.usd(o.valueCents)}</div></div>
+        <div class="card stat"><div class="label">Profit / loss</div><div class="value num ${fmt.cls(o.pnlCents)}">${fmt.signedUsd(o.pnlCents)}</div>
+          <div class="small muted">Available cash ${fmt.usd(o.cashCents)}</div></div>
+      </div>
+
+      <div class="card">
+        ${o.nextTier
+          ? html`<div class="row wrap"><strong>${fmt.usd(o.nextTier.remainingCents)} more invested reaches ${o.nextTier.name}</strong><span class="spacer"></span><span class="small muted">${o.nextTier.perks[0]} · ${o.nextTier.perks[1]}</span></div>`
+          : html`<strong>You're at the top tier. Every portfolio is open and commission is waived.</strong>`}
+        <progress class="pl-progress" max="100" value="${progress.toFixed(1)}"></progress>
+        <div class="pl-tiers">${catalog.tiers.map((t, i) => html`
+          <div class="pl-tier ${i === myRank ? 'current' : ''} ${i < myRank ? 'passed' : ''}">
+            <div class="row">${tierBadge(t.name)}${i === myRank ? html`<span class="small accent">You are here</span>` : ''}</div>
+            <div class="num small muted">${usdRange(t)} invested</div>
+            <ul>${t.perks.map((p) => html`<li>${p}</li>`)}</ul>
+          </div>`)}</div>
+        <p class="small muted">Tiers are automatic and follow the total you have invested in portfolios. Withdrawing can move you to a lower tier.</p>
+      </div>
+
+      <h2>Choose a portfolio</h2>
+      <div class="grid cols-2">${catalog.portfolios.map((p) => {
+        const open = o.tier.portfolios.includes(p.id);
+        const needed = catalog.tiers.find((t) => t.id === p.minTier);
+        return html`
+        <form class="card pl-card ${open ? '' : 'locked'}" data-portfolio="${p.id}">
+          <div class="row"><h3 class="pl-name">${p.name}</h3>${riskDots(p.risk)}<span class="spacer"></span>${open ? '' : html`<span class="badge">Unlocks at ${needed.name}</span>`}</div>
+          <p class="small muted">${p.summary}</p>
+          ${allocationBar(p.holdings)}${legend(p.holdings)}
+          <div class="row pl-invest">
+            <input name="amount" type="number" min="${catalog.minInvestCents / 100}" step="0.01" placeholder="Amount (min $${catalog.minInvestCents / 100})" required>
+            <button class="primary" type="submit">Invest</button>
+          </div>
+          ${open ? '' : html`<div class="small muted">Available once your total invested reaches ${fmt.usd(needed.minCents).replace('.00', '')}, including this investment.</div>`}
+        </form>`;
+      })}</div>
+
+      <h2>Your investments</h2>
+      ${o.investments.length
+        ? o.investments.map((inv) => html`
+          <div class="card pl-holding">
+            <div class="row wrap">
+              <h3 class="pl-name">${inv.name}</h3>${riskDots(inv.risk)}<span class="small muted">since ${new Date(inv.createdAt).toLocaleDateString()}</span>
+              <span class="spacer"></span>
+              <div class="pl-figs">
+                <div><span class="small muted">Invested</span><span class="num">${fmt.usd(inv.investedCents)}</span></div>
+                <div><span class="small muted">Value</span><span class="num">${fmt.usd(inv.valueCents)}</span></div>
+                <div><span class="small muted">P&amp;L</span><span class="num ${fmt.cls(inv.pnlCents)}">${fmt.signedUsd(inv.pnlCents)} (${fmt.pct(inv.pnlPct)})</span></div>
+              </div>
+            </div>
+            ${allocationBar(inv.holdings)}
+            <details><summary class="small">Holdings</summary>
+              <div class="table-wrap"><table><thead><tr><th>Asset</th><th class="right">Quantity</th><th class="right">Price</th><th class="right">Value</th><th class="right">Share</th></tr></thead>
+              <tbody>${inv.holdings.map((h) => html`<tr><td><span class="pl-swatch" data-c="${colorFor(h.symbol)}"></span>${h.symbol} <span class="muted small">${h.name}</span></td><td class="right num">${fmt.qty(h.quantity)}</td><td class="right num">${fmt.price(h.price, h.symbol)}</td><td class="right num">${fmt.usd(h.valueCents)}</td><td class="right num">${h.weightPct.toFixed(1)}%</td></tr>`)}</tbody></table></div>
+            </details>
+            <div class="row wrap pl-actions">
+              <form class="row" data-topup="${inv.id}"><input name="amount" type="number" min="${catalog.minInvestCents / 100}" step="0.01" placeholder="Add amount" required><button type="submit">Add money</button></form>
+              <span class="spacer"></span>
+              <span class="small muted">Withdraw to cash:</span>
+              ${[25, 50, 100].map((pct) => html`<button class="small" data-withdraw="${inv.id}" data-pct="${pct}">${pct === 100 ? 'All' : pct + '%'}</button>`)}
+            </div>
+          </div>`)
+        : html`<div class="card empty">No investments yet. Pick a portfolio above to start from $${catalog.minInvestCents / 100}.</div>`}
+
+      <p class="small muted">Portfolio values move with market prices and can fall as well as rise. There is no guaranteed return. Investing in a portfolio buys the listed assets at the current price; spreads and your tier's commission apply. Demo mode: prices and funds are simulated.</p>`.s;
+
+    paintSwatches(main);
+    const busy = (b, on) => (b.disabled = on);
+    $$('[data-portfolio]', main).forEach((form) => onSubmit(form, async (d) => {
+      const r = await api('POST', '/invest', { portfolio: form.dataset.portfolio, amount: d.amount });
+      toast(`Invested ${fmt.usd(r.spentCents)}. Your tier: ${r.tier.name}.`);
+      await load();
+    }));
+    $$('[data-topup]', main).forEach((form) => onSubmit(form, async (d) => {
+      const r = await api('POST', `/invest/${form.dataset.topup}/topup`, { amount: d.amount });
+      toast(`Added ${fmt.usd(r.spentCents)}.`);
+      await load();
+    }));
+    $$('[data-withdraw]', main).forEach((b) => (b.onclick = async () => {
+      const pct = Number(b.dataset.pct);
+      if (pct === 100 && !confirm('Sell everything in this portfolio and return the money to your available cash?')) return;
+      busy(b, true);
+      try {
+        const r = await api('POST', `/invest/${b.dataset.withdraw}/withdraw`, { percent: pct });
+        toast(`${fmt.usd(r.proceedsCents)} returned to your available cash.`);
+        await load();
+      } catch (err) { toast(err.message, true); busy(b, false); }
+    }));
+  };
+  await load();
+  const t = setInterval(() => { if (!main.contains(document.activeElement) || document.activeElement === document.body) load().catch(() => {}); }, 10000);
+  return { unmount: () => clearInterval(t) };
 };
 
 // ---------- public landing page (shown at / to signed-out visitors) ----------
@@ -692,7 +1000,7 @@ const downsample = (arr, n) => (arr.length <= n ? arr : Array.from({ length: n }
 
 async function renderLanding() {
   const cfg = await loadConfig();
-  const { instruments } = await api('GET', '/instruments');
+  const [{ instruments }, catalog] = await Promise.all([api('GET', '/instruments'), api('GET', '/invest/catalog')]);
   state.instruments = instruments;
   const histories = Object.fromEntries(
     await Promise.all(instruments.map(async (i) => [i.symbol, downsample((await api('GET', `/instruments/${encodeURIComponent(i.symbol)}/history`)).history, 60)]))
@@ -731,6 +1039,7 @@ async function renderLanding() {
   const FAQ = [
     ['Is real money involved?', 'Not yet. Vision Trade currently runs in demo mode: deposits, prices and trades are simulated so you can learn how everything works without risking anything. We will announce clearly before real-money accounts open.'],
     ['What can I trade?', `${instruments.length} instruments across crypto, forex, stocks and commodities, all priced in US dollars from one cash balance.`],
+    ['How do the investment plans work?', 'Pick a portfolio (Conservative, Balanced, Growth or Aggressive) and invest from $100. Your money buys the assets in that portfolio, so its value rises and falls with their prices. Tiers (Startup, Silver, Gold, Platinum) follow how much you have invested and unlock lower commission and more portfolios. You can withdraw part or all of it back to cash at any time.'],
     ['How much do I need to start?', 'Orders start from $1, and you can buy fractions of a share or coin. Enter a dollar amount and we work out the quantity.'],
     ['What does it cost?', 'Each market has a small bid/ask spread. Crypto and commodities also carry a commission; stocks and forex have none. You always see the estimated cost before you confirm.'],
     ['How do withdrawals work?', 'Request a withdrawal from your wallet. The amount is set aside straight away, and our team reviews each request before it is paid out. You can cancel while it is pending.'],
@@ -743,7 +1052,7 @@ async function renderLanding() {
       <header class="lp-nav">
         <a class="brand" href="#/">${LOGO}<span>Vision Trade</span></a>
         <nav class="lp-links" aria-label="Main">
-          <a href="#markets">Markets</a><a href="#how">How it works</a><a href="#pricing">Pricing</a><a href="#security">Security</a><a href="#faq">FAQ</a>
+          <a href="#markets">Markets</a><a href="#plans">Invest</a><a href="#how">How it works</a><a href="#pricing">Pricing</a><a href="#security">Security</a><a href="#faq">FAQ</a><a href="#/learn">Learn</a>
         </nav>
         <div class="row">
           <a href="#/login" class="lp-signin">Sign in</a>
@@ -803,6 +1112,25 @@ async function renderLanding() {
           </div>`)}</div>
       </section>
 
+      <section class="lp-section" id="plans">
+        <div class="lp-head"><span class="lp-eyebrow">Investment plans</span><h2>Invest from $${catalog.minInvestCents / 100} in a ready-made portfolio</h2>
+          <p class="muted">Choose a risk level and invest one amount; we spread it across gold, currencies, stocks and crypto. Your tier rises automatically as you invest more, unlocking lower fees and more portfolios. Withdraw to cash any time.</p></div>
+        <div class="lp-grid4">${catalog.tiers.map((t) => html`
+          <div class="card lp-class lp-tier">
+            ${tierBadge(t.name)}
+            <div class="num lp-tier-range">${usdRange(t)}</div>
+            <ul class="small muted">${t.perks.map((p) => html`<li>${p}</li>`)}</ul>
+          </div>`)}</div>
+        <div class="lp-grid4 lp-portfolios">${catalog.portfolios.map((p) => html`
+          <div class="card lp-class">
+            <div class="row"><h3>${p.name}</h3><span class="spacer"></span>${riskDots(p.risk)}</div>
+            ${allocationBar(p.holdings)}
+            <p class="muted small">${p.summary}</p>
+          </div>`)}</div>
+        <div class="row wrap lp-ctas"><a href="${signUpUrl}"><button class="primary lp-big">Start investing</button></a>
+          <span class="small muted">Values move with the market and can fall as well as rise. No returns are guaranteed.</span></div>
+      </section>
+
       <section class="lp-section" id="how">
         <div class="lp-head"><span class="lp-eyebrow">How it works</span><h2>From sign-up to first trade in minutes</h2></div>
         <ol class="lp-steps">
@@ -853,15 +1181,7 @@ async function renderLanding() {
         <a href="${signUpUrl}"><button class="primary lp-big">Create free account</button></a>
       </section>
 
-      <footer class="lp-footer">
-        <div class="lp-footer-top">
-          <div class="brand">${LOGO}<span>Vision Trade</span></div>
-          <nav class="lp-links" aria-label="Footer"><a href="#markets">Markets</a><a href="#pricing">Pricing</a><a href="#security">Security</a><a href="#faq">FAQ</a><a href="#/login">Sign in</a>${cfg.mainSiteUrl ? html`<a href="${cfg.mainSiteUrl}">Vision Enterprise</a>` : ''}</nav>
-        </div>
-        <p class="small muted"><strong>Risk warning:</strong> Trading and investing involve risk. The value of investments can go down as well as up, and you may get back less than you put in. Crypto assets are highly volatile. Past performance is not a reliable indicator of future results. Nothing on this site is investment advice.</p>
-        <p class="small muted">Vision Trade currently operates in demo mode with simulated prices and funds. Prices shown are for illustration and are not live market data.</p>
-        <p class="small muted">© ${new Date().getFullYear()} Vision Enterprise.</p>
-      </footer>
+      ${siteFooter(cfg)}
     </div>`.s;
 
   // markets table
@@ -875,6 +1195,7 @@ async function renderLanding() {
     drawMarkets();
   }));
   // in-page anchors (the app uses hash routing, so scroll manually)
+  paintSwatches(document.getElementById('app'));
   $$('a[href^="#"]:not([href^="#/"])').forEach((a) => (a.onclick = (e) => {
     e.preventDefault();
     document.getElementById(a.getAttribute('href').slice(1))?.scrollIntoView({ behavior: 'smooth' });
@@ -945,11 +1266,20 @@ async function router() {
   state.view = null;
   window.scrollTo(0, 0);
 
+  const page = name === '' ? 'home' : name === 'legal' ? `legal/${rest[0] || ''}` : name;
+  trackView(page);
+
   if (name === 'login' || name === 'register') {
     if (state.user) { location.hash = '#/dashboard'; return; }
     return renderAuth(name);
   }
   if (!state.user) state.user = await fetchMe();
+  if (name === 'learn' || name === 'legal' || name === 'support') {
+    if (state.user) connectPrices();
+    const fn = name === 'learn' ? views_learn : name === 'legal' ? views_legal : views_support;
+    try { state.view = (await fn(decodeURIComponent(rest.join('/')))) || {}; } catch (err) { toast(err.message, true); }
+    return;
+  }
   if (!state.user) {
     if (name === '' || name === 'home') {
       try { await renderLanding(); } catch (err) { console.error(err); location.hash = '#/login'; }

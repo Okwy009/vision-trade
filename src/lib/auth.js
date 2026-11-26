@@ -69,16 +69,18 @@ function clearSessionCookie(res) {
 }
 
 function authMiddleware({ db, config }) {
-  const findUser = db.prepare('SELECT id, email, name, role, status, created_at FROM users WHERE id = ?');
   const requireAuth = (req, _res, next) => {
     const token = parseCookies(req.headers.cookie)[COOKIE];
     const payload = verifyToken(token, config.jwtSecret);
     if (!payload) return next(new HttpError(401, 'Not signed in'));
-    const user = findUser.get(payload.sub);
-    if (!user) return next(new HttpError(401, 'Not signed in'));
-    if (user.status !== 'active') return next(new HttpError(403, 'Account suspended'));
-    req.user = user;
-    next();
+    db.get('SELECT id, email, name, role, status, created_at FROM users WHERE id = ?', [payload.sub])
+      .then((user) => {
+        if (!user) return next(new HttpError(401, 'Not signed in'));
+        if (user.status !== 'active') return next(new HttpError(403, 'Account suspended'));
+        req.user = { ...user, id: Number(user.id) };
+        next();
+      })
+      .catch(next);
   };
   const requireAdmin = (req, res, next) =>
     requireAuth(req, res, (err) => {

@@ -38,24 +38,22 @@ async function getSupabaseUser(config, accessToken) {
 }
 
 /** Find or create the local trading account for a Supabase user. */
-function upsertLocalUser(db, su) {
-  let user = db.prepare('SELECT * FROM users WHERE supabase_id = ?').get(su.id);
+async function upsertLocalUser(db, su) {
+  const user = await db.get('SELECT * FROM users WHERE supabase_id = ?', [su.id]);
   if (user) return { user, created: false };
 
-  const byEmail = db.prepare('SELECT * FROM users WHERE email = ?').get(su.email);
+  const byEmail = await db.get('SELECT * FROM users WHERE email = ?', [su.email]);
   if (byEmail) {
     // Only link to an existing account when Supabase has verified the email,
     // otherwise anyone could claim an account by signing up with its address.
     if (!su.emailConfirmed || byEmail.supabase_id)
       throw new HttpError(409, 'An account with this email already exists here. Verify your email, or contact support.');
-    db.prepare('UPDATE users SET supabase_id = ? WHERE id = ?').run(su.id, byEmail.id);
-    return { user: db.prepare('SELECT * FROM users WHERE id = ?').get(byEmail.id), created: false };
+    await db.run('UPDATE users SET supabase_id = ? WHERE id = ?', [su.id, byEmail.id]);
+    return { user: await db.get('SELECT * FROM users WHERE id = ?', [byEmail.id]), created: false };
   }
 
-  const { lastInsertRowid } = db
-    .prepare("INSERT INTO users (email, name, password_hash, supabase_id) VALUES (?, ?, 'external$supabase', ?)")
-    .run(su.email, su.name, su.id);
-  return { user: db.prepare('SELECT * FROM users WHERE id = ?').get(lastInsertRowid), created: true };
+  const id = await db.insert("INSERT INTO users (email, name, password_hash, supabase_id) VALUES (?, ?, 'external$supabase', ?)", [su.email, su.name, su.id]);
+  return { user: await db.get('SELECT * FROM users WHERE id = ?', [id]), created: true };
 }
 
 module.exports = { enabled, getSupabaseUser, upsertLocalUser };

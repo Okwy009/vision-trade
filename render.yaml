@@ -3,21 +3,19 @@ services:
   - type: web
     name: vision-trade
     runtime: node
-    plan: starter            # a persistent disk needs a paid instance
+    plan: free               # data lives in Supabase Postgres (DATABASE_URL), so no disk is needed
     buildCommand: npm ci --omit=dev
     startCommand: npm start
-    healthCheckPath: /healthz
-    disk:
-      name: data
-      mountPath: /var/data
-      sizeGB: 1
+    healthCheckPath: /api/health
     envVars:
       - key: NODE_ENV
         value: production
       - key: NODE_VERSION
         value: "22"
-      - key: DB_PATH
-        value: /var/data/vision.db
+      - key: DATABASE_URL
+        sync: false
+      - key: SUPPORT_EMAIL
+        sync: false
       - key: JWT_SECRET
         generateValue: true
       - key: ADMIN_EMAIL

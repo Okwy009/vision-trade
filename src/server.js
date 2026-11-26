@@ -2,8 +2,9 @@
 const { buildConfig } = require('./config');
 const { createApp } = require('./app');
 
+(async () => {
 const config = buildConfig();
-const ctx = createApp(config);
+const ctx = await createApp(config);
 ctx.start();
 
 const server = ctx.app.listen(config.port, () => {
@@ -13,10 +14,13 @@ const server = ctx.app.listen(config.port, () => {
 
 const shutdown = () => {
   server.close(() => {
-    ctx.stop();
-    process.exit(0);
+    ctx.stop().finally(() => process.exit(0));
   });
   setTimeout(() => process.exit(0), 3000).unref();
 };
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
+})().catch((err) => {
+  console.error('[startup] failed:', err.message);
+  process.exit(1);
+});
