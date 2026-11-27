@@ -1,0 +1,175 @@
+'use strict';
+const { test, before, after } = require('node:test');
+const assert = require('node:assert/strict');
+const { makeApp } = require('./helpers');
+
+let ctx, server, base;
+before(async () => {
+  ctx = await makeApp({ localSignup: true });
+  await new Promise((r) => (server = ctx.app.listen(0, r)));
+  base = `http://127.0.0.1:${server.address().port}/api`;
+});
+after(async () => { server.close(); await ctx.stop(); });
+
+function client() {
+  let cookie = '';
+  return async (method, path, body) => {
+    const res = await fetch(base + path, { method, headers: { 'Content-Type': 'application/json', ...(cookie && { Cookie: cookie }) }, body: body ? JSON.stringify(body) : undefined });
+    const set = res.headers.get('set-cookie');
+    if (set) cookie = set.split(';')[0];
+    return { status: res.status, body: await res.json() };
+  };
+}
+
+async function newUser(email) {
+  const api = client();
+  const r = await api('POST', '/auth/register', { email, name: 'Wallet Tester', password: 'password123' });
+  assert.equal(r.status, 201);
+  return api;
+}
+
+async function adminClient() {
+  const admin = client();
+  await admin('POST', '/auth/login', { email: 'admin@test.local', password: 'adminpass1' });
+  return admin;
+}
+
+const cash = async (api) => (await api('GET', '/wallet')).body.balances.cashCents;
+
+test('wallet lists all four methods and Nigerian banks', async () => {
+  const api = await newUser('catalog@example.com');
+  const w = (await api('GET', '/wallet')).body;
+  assert.deepEqual(w.methods.map((m) => m.id), ['bank_ng', 'card', 'crypto_usdt', 'wire_usd']);
+  assert.equal(w.methods.find((m) => m.id === 'card').withdraw.enabled, false);
+  assert.ok(w.banks.includes('Zenith Bank'));
+  assert.deepEqual(w.payoutMethods, []);
+});
+
+test('card deposit is instant, fee charged on top', async () => {
+  const api = await newUser('card@example.com');
+  const r = await api('POST', '/wallet/deposits', { method: 'card', amount: 200 });
+  assert.equal(r.status, 201);
+  assert.equal(r.body.deposit.status, 'succeeded');
+  assert.equal(r.body.deposit.feeCents, 300); // 1.5% of $200
+  assert.match(r.body.deposit.reference, /^VT-D-[A-Z2-9]{8}$/);
+  assert.equal(await cash(api), 20_000);
+});
+
+test('bank transfer deposit waits for admin confirmation', async () => {
+  const api = await newUser('bank@example.com');
+  let r = await api('POST', '/wallet/deposits', { method: 'bank_ng', amount: 1000 });
+  assert.equal(r.status, 201);
+  const d = r.body.deposit;
+  assert.equal(d.status, 'pending');
+  assert.ok(d.instructions.some(([k, val]) => k === 'Narration / reference' && val === d.reference));
+  assert.equal(await cash(api), 0);
+
+  r = await api('POST', `/wallet/deposits/${d.id}/sent`, {});
+  assert.ok(r.body.deposit.sentAt);
+
+  // Users cannot confirm their own deposit
+  assert.equal((await api('POST', `/admin/deposits/${d.id}/review`, { decision: 'confirm' })).status, 403);
+
+  const admin = await adminClient();
+  const queue = (await admin('GET', '/admin/deposits?status=pending')).body.deposits;
+  assert.ok(queue.some((x) => x.id === d.id && x.email === 'bank@example.com'));
+  // Credit what actually arrived
+  r = await admin('POST', `/admin/deposits/${d.id}/review`, { decision: 'confirm', receivedAmount: 990 });
+  assert.equal(r.body.deposit.status, 'succeeded');
+  assert.equal(r.body.deposit.amountCents, 99_000);
+  assert.equal(await cash(api), 99_000);
+
+  // Confirming twice is refused and credits nothing more
+  assert.equal((await admin('POST', `/admin/deposits/${d.id}/review`, { decision: 'confirm' })).status, 400);
+  assert.equal(await cash(api), 99_000);
+});
+
+test('manual deposits can be cancelled or rejected; limits per method apply', async () => {
+  const api = await newUser('manual@example.com');
+  assert.equal((await api('POST', '/wallet/deposits', { method: 'wire_usd', amount: 100 })).status, 400); // wire min $500
+  assert.equal((await api('POST', '/wallet/deposits', { method: 'crypto_usdt', amount: 50, network: 'BEP20' })).status, 400);
+
+  const usdt = (await api('POST', '/wallet/deposits', { method: 'crypto_usdt', amount: 50, network: 'TRC20' })).body.deposit;
+  const addr = usdt.instructions.find(([k]) => k === 'Deposit address')[1];
+  assert.match(addr, /^DEMO-TRC20-/); // never a real address while simulated
+  const cancelled = (await api('DELETE', `/wallet/deposits/${usdt.id}`)).body.deposit;
+  assert.equal(cancelled.status, 'failed');
+  assert.equal(cancelled.reviewNote, 'Cancelled by you');
+
+  const wire = (await api('POST', '/wallet/deposits', { method: 'wire_usd', amount: 600 })).body.deposit;
+  const admin = await adminClient();
+  const r = await admin('POST', `/admin/deposits/${wire.id}/review`, { decision: 'reject', note: 'No payment found' });
+  assert.equal(r.body.deposit.status, 'failed');
+  assert.equal(await cash(api), 0);
+});
+
+test('payout accounts are validated; cards cannot receive withdrawals', async () => {
+  const api = await newUser('payout@example.com');
+  const add = (type, details) => api('POST', '/wallet/payout-methods', { type, details });
+  assert.equal((await add('bank_ng', { bankName: 'Zenith Bank', accountNumber: '12345', accountName: 'Test' })).status, 400);
+  assert.equal((await add('bank_ng', { bankName: 'Not A Bank', accountNumber: '0123456789', accountName: 'Test User' })).status, 400);
+  assert.equal((await add('crypto_usdt', { network: 'TRC20', address: '0x1234' })).status, 400);
+  assert.equal((await add('wire_usd', { beneficiaryName: 'Test User', bankName: 'Chase', swift: 'BAD', accountNumber: '123456789', country: 'USA' })).status, 400);
+  assert.equal((await add('card', {})).status, 400);
+
+  let r = await add('bank_ng', { bankName: 'Guaranty Trust Bank (GTBank)', accountNumber: '0123 456 789', accountName: 'Test User' });
+  assert.equal(r.status, 201);
+  assert.equal(r.body.payoutMethod.label, 'Guaranty Trust Bank (GTBank) •••• 6789');
+  assert.equal((await add('crypto_usdt', { network: 'TRC20', address: 'TXYZabcdefghijkmnopqrstuvwxyz12345' })).status, 201);
+  assert.equal((await add('crypto_usdt', { network: 'ERC20', address: '0x' + 'a'.repeat(40) })).status, 201);
+  r = await add('wire_usd', { beneficiaryName: 'Test User', bankName: 'Chase', swift: 'chasus33', accountNumber: 'GB29 NWBK 6016 1331 9268 19', country: 'United Kingdom' });
+  assert.equal(r.status, 201);
+
+  const list = (await api('GET', '/wallet')).body.payoutMethods;
+  assert.equal(list.length, 4);
+  assert.ok(list.every((p) => !('details' in p))); // full numbers are never sent back to the browser
+
+  // Another user cannot use or delete them
+  const other = await newUser('other@example.com');
+  assert.equal((await other('DELETE', `/wallet/payout-methods/${list[0].id}`)).status, 404);
+  assert.equal((await api('DELETE', `/wallet/payout-methods/${list[0].id}`)).status, 200);
+  assert.equal((await api('GET', '/wallet')).body.payoutMethods.length, 3);
+});
+
+test('withdrawals: fee comes out of the amount, admin sees full payout details', async () => {
+  const api = await newUser('withdraw@example.com');
+  await api('POST', '/wallet/deposits', { method: 'card', amount: 1000 });
+  const wire = (await api('POST', '/wallet/payout-methods', { type: 'wire_usd', details: { beneficiaryName: 'Withdraw Tester', bankName: 'Barclays', swift: 'BARCGB22', accountNumber: 'GB29NWBK60161331926819', country: 'United Kingdom' } })).body.payoutMethod;
+  const usdt = (await api('POST', '/wallet/payout-methods', { type: 'crypto_usdt', details: { network: 'ERC20', address: '0x' + 'b'.repeat(40) } })).body.payoutMethod;
+
+  assert.equal((await api('POST', '/wallet/withdrawals', { amount: 50, payoutMethodId: wire.id })).status, 400); // wire min $100
+  let r = await api('POST', '/wallet/withdrawals', { amount: 300, payoutMethodId: wire.id });
+  assert.equal(r.status, 201);
+  assert.equal(r.body.withdrawal.feeCents, 2_500);
+  assert.equal(r.body.withdrawal.receiveCents, 27_500);
+  assert.equal(r.body.withdrawal.status, 'pending');
+  const wid = r.body.withdrawal.id;
+
+  r = await api('POST', '/wallet/withdrawals', { amount: 100, payoutMethodId: usdt.id });
+  assert.equal(r.body.withdrawal.feeCents, 500); // ERC20 network fee
+
+  // Someone else's payout account is refused
+  const other = await newUser('thief@example.com');
+  await other('POST', '/wallet/deposits', { method: 'card', amount: 500 });
+  assert.equal((await other('POST', '/wallet/withdrawals', { amount: 100, payoutMethodId: wire.id })).status, 400);
+
+  const w = (await api('GET', '/wallet')).body;
+  assert.equal(w.balances.cashCents, 100_000 - 30_000 - 10_000);
+  assert.equal(w.balances.heldCents, 40_000);
+
+  const admin = await adminClient();
+  const queue = (await admin('GET', '/admin/withdrawals?status=pending')).body.withdrawals;
+  const item = queue.find((x) => x.id === wid);
+  assert.equal(item.payoutDetails.swift, 'BARCGB22');
+  assert.equal(item.payoutDetails.accountNumber, 'GB29NWBK60161331926819');
+  assert.equal(item.newPayoutAccount, true);
+
+  r = await admin('POST', `/admin/withdrawals/${wid}/review`, { decision: 'approve' });
+  assert.equal(r.body.withdrawal.status, 'completed');
+  const after = (await api('GET', '/wallet')).body;
+  assert.equal(after.balances.heldCents, 10_000);
+  assert.equal(after.balances.cashCents, 60_000);
+  const done = after.withdrawals.find((x) => x.id === wid);
+  assert.equal(done.status, 'completed');
+  assert.equal(done.receiveCents, 27_500);
+});

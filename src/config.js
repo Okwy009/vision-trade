@@ -71,6 +71,17 @@ function buildConfig(overrides = {}) {
     // Allow email/password sign-up directly on the trading app. Defaults to off once Supabase is configured.
     localSignup: env.LOCAL_SIGNUP ? env.LOCAL_SIGNUP === 'true' : !env.SUPABASE_URL,
 
+    // Where users send manual deposits. Leave unset while simulated: the app then shows clearly-marked demo details.
+    payIn: {
+      bankName: env.PAYIN_BANK_NAME || '',
+      accountName: env.PAYIN_ACCOUNT_NAME || '',
+      accountNumber: env.PAYIN_ACCOUNT_NUMBER || '',
+      wireBeneficiary: env.PAYIN_WIRE_BENEFICIARY || '',
+      wireBank: env.PAYIN_WIRE_BANK || '',
+      wireSwift: env.PAYIN_WIRE_SWIFT || '',
+      wireAccount: env.PAYIN_WIRE_ACCOUNT || '',
+    },
+
     autoInvestIntervalMs: Number(env.AUTO_INVEST_CHECK_MS || 30_000),
 
     admin: {

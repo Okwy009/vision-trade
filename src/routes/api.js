@@ -118,14 +118,31 @@ function apiRouter({ db, config, market, trading, wallet, autoInvest, invest, pa
 
   // ---------- Wallet ----------
   r.get('/wallet', requireAuth, route(async (req, res) => {
-    const [balances, deposits, withdrawals, transactions] = await Promise.all([
+    const [balances, deposits, withdrawals, transactions, payoutMethods] = await Promise.all([
       ledger.balances(db, req.user.id), wallet.listDeposits(req.user.id), wallet.listWithdrawals(req.user.id), wallet.transactions(req.user.id),
+      wallet.listPayoutMethods(req.user.id),
     ]);
-    res.json({ balances, deposits, withdrawals, transactions, limits: config.limits, paymentsProvider: payments.name });
+    res.json({ balances, deposits, withdrawals, transactions, payoutMethods, limits: config.limits, paymentsProvider: payments.name, ...wallet.catalog() });
   }));
 
   r.post('/wallet/deposits', requireAuth, writeLimiter, route(async (req, res) => {
     res.status(201).json(await wallet.deposit(req.user, req.body));
+  }));
+
+  r.post('/wallet/deposits/:id/sent', requireAuth, writeLimiter, route(async (req, res) => {
+    res.json({ deposit: await wallet.markDepositSent(req.user, v.id(req.params.id)) });
+  }));
+
+  r.delete('/wallet/deposits/:id', requireAuth, writeLimiter, route(async (req, res) => {
+    res.json({ deposit: await wallet.cancelDeposit(req.user, v.id(req.params.id)) });
+  }));
+
+  r.post('/wallet/payout-methods', requireAuth, writeLimiter, route(async (req, res) => {
+    res.status(201).json({ payoutMethod: await wallet.addPayoutMethod(req.user, req.body) });
+  }));
+
+  r.delete('/wallet/payout-methods/:id', requireAuth, writeLimiter, route(async (req, res) => {
+    res.json(await wallet.removePayoutMethod(req.user, v.id(req.params.id)));
   }));
 
   r.post('/wallet/withdrawals', requireAuth, writeLimiter, route(async (req, res) => {
@@ -192,6 +209,7 @@ function apiRouter({ db, config, market, trading, wallet, autoInvest, invest, pa
     res.json({
       users: await count('SELECT COUNT(*) AS n FROM users'),
       pendingWithdrawals: await count("SELECT COUNT(*) AS n FROM withdrawals WHERE status = 'pending'"),
+      pendingDeposits: await count("SELECT COUNT(*) AS n FROM deposits WHERE status = 'pending' AND provider = 'manual'"),
       pendingWithdrawalCents: await count("SELECT COALESCE(SUM(amount_cents),0) AS n FROM withdrawals WHERE status = 'pending'"),
       totalDepositsCents: await count("SELECT COALESCE(SUM(amount_cents),0) AS n FROM deposits WHERE status = 'succeeded'"),
       totalCashCents: await count('SELECT COALESCE(SUM(amount_cents),0) AS n FROM ledger_entries'),
@@ -246,7 +264,9 @@ function apiRouter({ db, config, market, trading, wallet, autoInvest, invest, pa
     const list = [];
     for (const w of await wallet.listAllWithdrawals(status)) {
       const t = await tierForUser(db, w.userId);
-      list.push({ ...w, tier: t.name, tierPriority: t.priority });
+      // Fraud signal: payout account added less than 48 hours before the request.
+      const newPayoutAccount = !!w.payoutMethodCreatedAt && Date.parse(w.createdAt) - Date.parse(w.payoutMethodCreatedAt) < 48 * 3600 * 1000;
+      list.push({ ...w, tier: t.name, tierPriority: t.priority, newPayoutAccount });
     }
     // Pending requests come first, higher tiers before lower, oldest first within a tier; the rest newest first.
     list.sort((a, b) => {
@@ -260,6 +280,18 @@ function apiRouter({ db, config, market, trading, wallet, autoInvest, invest, pa
 
   r.post('/admin/withdrawals/:id/review', requireAdmin, route(async (req, res) => {
     res.json({ withdrawal: await wallet.reviewWithdrawal(req.user, v.id(req.params.id), req.body) });
+  }));
+
+  r.get('/admin/deposits', requireAdmin, route(async (req, res) => {
+    const status = ['pending', 'succeeded', 'failed'].includes(req.query.status) ? req.query.status : undefined;
+    let list = await wallet.listAllDeposits(status);
+    // Pending queue: only manual deposits need a person; ones the user marked as sent come first.
+    if (status === 'pending') list = list.filter((d) => d.method !== 'card').sort((a, b) => (!!b.sentAt - !!a.sentAt) || a.id - b.id);
+    res.json({ deposits: list });
+  }));
+
+  r.post('/admin/deposits/:id/review', requireAdmin, route(async (req, res) => {
+    res.json({ deposit: await wallet.reviewDeposit(req.user, v.id(req.params.id), req.body) });
   }));
 
   r.get('/admin/support', requireAdmin, route(async (req, res) => {

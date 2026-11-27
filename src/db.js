@@ -109,6 +109,18 @@ CREATE TABLE IF NOT EXISTS withdrawals (
   UNIQUE (user_id, idempotency_key)
 );
 
+-- Saved accounts that withdrawals are paid to. Soft-deleted so old withdrawals keep their record.
+CREATE TABLE IF NOT EXISTS payout_methods (
+  id         ${ID},
+  user_id    ${INT} NOT NULL REFERENCES users(id),
+  type       TEXT NOT NULL,
+  label      TEXT NOT NULL,
+  details    TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (${NOW}),
+  deleted_at TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_payout_methods_user ON payout_methods(user_id);
+
 CREATE TABLE IF NOT EXISTS invest_plans (
   id            ${ID},
   user_id       ${INT} NOT NULL REFERENCES users(id),
@@ -176,7 +188,31 @@ CREATE TABLE IF NOT EXISTS audit_log (
 `;
 }
 
-const TABLES = ['users', 'ledger_entries', 'positions', 'orders', 'deposits', 'withdrawals', 'invest_plans', 'investments', 'investment_holdings', 'support_tickets', 'page_views', 'audit_log'];
+
+// Columns added after the first release. Applied to existing databases on start-up (idempotent).
+function addedColumns(dialect) {
+  const INT = dialect === 'pg' ? 'BIGINT' : 'INTEGER';
+  return [
+    ['deposits', 'method', 'TEXT'],
+    ['deposits', 'fee_cents', `${INT} NOT NULL DEFAULT 0`],
+    ['deposits', 'reference', 'TEXT'],
+    ['deposits', 'details', 'TEXT'],
+    ['deposits', 'sent_at', 'TEXT'],
+    ['deposits', 'reviewed_by', INT],
+    ['deposits', 'review_note', 'TEXT'],
+    ['withdrawals', 'method', 'TEXT'],
+    ['withdrawals', 'payout_method_id', INT],
+    ['withdrawals', 'fee_cents', `${INT} NOT NULL DEFAULT 0`],
+    ['withdrawals', 'reference', 'TEXT'],
+  ];
+}
+const POST_MIGRATION_SQL = `
+CREATE UNIQUE INDEX IF NOT EXISTS ix_deposits_reference ON deposits(reference);
+CREATE UNIQUE INDEX IF NOT EXISTS ix_withdrawals_reference ON withdrawals(reference);
+CREATE INDEX IF NOT EXISTS ix_deposits_status ON deposits(status);
+`;
+
+const TABLES = ['users', 'ledger_entries', 'positions', 'orders', 'deposits', 'withdrawals', 'payout_methods', 'invest_plans', 'investments', 'investment_holdings', 'support_tickets', 'page_views', 'audit_log'];
 
 const nowIso = (offsetMs = 0) => new Date(Date.now() + offsetMs).toISOString();
 
@@ -240,6 +276,11 @@ class SqliteDb extends Db {
       }
     }
     this.conn.exec(schemaSql('sqlite'));
+    for (const [table, col, type] of addedColumns('sqlite')) {
+      const cols = this.conn.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
+      if (!cols.includes(col)) this.conn.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${type}`);
+    }
+    this.conn.exec(POST_MIGRATION_SQL);
     return this;
   }
 
@@ -331,6 +372,8 @@ class PgDb extends Db {
       await c.query(`CREATE SCHEMA IF NOT EXISTS ${PG_SCHEMA_NAME}`);
       await c.query(`SET search_path TO ${PG_SCHEMA_NAME}`);
       await c.query(schemaSql('pg'));
+      for (const [table, col, type] of addedColumns('pg')) await c.query(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS ${col} ${type}`);
+      await c.query(POST_MIGRATION_SQL);
       // Belt and braces for Supabase: even if this schema were ever exposed through its public API,
       // row level security with no policies means the anon/authenticated roles can read nothing.
       for (const t of TABLES) await c.query(`ALTER TABLE ${t} ENABLE ROW LEVEL SECURITY`);

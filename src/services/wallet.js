@@ -4,25 +4,55 @@ const { HttpError } = require('../lib/errors');
 const { toCents } = require('../lib/money');
 const { v } = require('../lib/http');
 const { nowIso } = require('../db');
+const pm = require('../lib/payment-methods');
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_PAYOUT_METHODS = 10;
+const MAX_PENDING_WITHDRAWALS = 5;
+const MAX_OPEN_MANUAL_DEPOSITS = 5;
 
-const serializeWithdrawal = (w) =>
+const parseJson = (s, fallback) => {
+  try { return s ? JSON.parse(s) : fallback; } catch { return fallback; }
+};
+
+const serializeDeposit = (d) =>
+  d && {
+    id: Number(d.id),
+    userId: Number(d.user_id),
+    email: d.email,
+    method: d.method || 'card',
+    amountCents: d.amount_cents,
+    feeCents: Number(d.fee_cents || 0),
+    status: d.status,
+    reference: d.reference || d.provider_ref,
+    instructions: parseJson(d.details, []),
+    sentAt: d.sent_at,
+    reviewNote: d.review_note,
+    createdAt: d.created_at,
+    completedAt: d.completed_at,
+  };
+
+const serializeWithdrawal = (w, { full = false } = {}) =>
   w && {
     id: Number(w.id),
     userId: Number(w.user_id),
     email: w.email,
+    method: w.method || 'bank_ng',
     amountCents: w.amount_cents,
+    feeCents: Number(w.fee_cents || 0),
+    receiveCents: w.amount_cents - Number(w.fee_cents || 0),
     destination: w.destination,
+    reference: w.reference || `VT-W-${w.id}`,
     status: w.status,
     reviewNote: w.review_note,
     providerRef: w.provider_ref,
     createdAt: w.created_at,
     reviewedAt: w.reviewed_at,
+    ...(full ? { payoutDetails: parseJson(w.pm_details, null), payoutMethodCreatedAt: w.pm_created_at } : {}),
   };
 
-const serializeDeposit = (d) =>
-  d && { id: Number(d.id), amountCents: d.amount_cents, status: d.status, provider: d.provider, reference: d.provider_ref, createdAt: d.created_at, completedAt: d.completed_at };
+const serializePayoutMethod = (p) =>
+  p && { id: Number(p.id), type: p.type, label: p.label, createdAt: p.created_at };
 
 class WalletService {
   constructor({ db, payments, config }) {
@@ -31,24 +61,52 @@ class WalletService {
     this.config = config;
   }
 
-  async deposit(user, { amount }) {
-    const amountCents = toCents(v.positiveNumber(amount, 'amount'));
-    const { minDepositCents, maxDepositCents } = this.config.limits;
-    if (amountCents < minDepositCents) throw new HttpError(400, `Minimum deposit is $${minDepositCents / 100}`);
-    if (amountCents > maxDepositCents) throw new HttpError(400, `Maximum deposit is $${maxDepositCents / 100}`);
+  catalog() {
+    return { methods: pm.publicCatalog(), banks: pm.NG_BANKS, dailyWithdrawalCents: this.config.limits.dailyWithdrawalCents };
+  }
 
-    const result = await this.payments.createDeposit({ userId: user.id, email: user.email, amountCents });
-    const id = await this.db.tx(async () => {
-      const depositId = await this.db.insert(
-        "INSERT INTO deposits (user_id, amount_cents, status, provider, provider_ref, created_at) VALUES (?,?, 'pending', ?, ?, ?)",
-        [user.id, amountCents, this.payments.name, result.reference, nowIso()]
+  // ---------- Deposits ----------
+
+  async deposit(user, { amount, method = 'card', network }) {
+    const m = pm.getMethod(method);
+    if (!m.deposit.enabled) throw new HttpError(400, `${m.name} deposits are not available`);
+    const amountCents = toCents(v.positiveNumber(amount, 'Amount'));
+    const min = Math.max(m.deposit.minCents, this.config.limits.minDepositCents);
+    const max = Math.min(m.deposit.maxCents, this.config.limits.maxDepositCents);
+    if (amountCents < min) throw new HttpError(400, `Minimum ${m.short.toLowerCase()} deposit is $${min / 100}`);
+    if (amountCents > max) throw new HttpError(400, `Maximum ${m.short.toLowerCase()} deposit is $${(max / 100).toLocaleString('en-US')}`);
+    const net = m.networks ? v.oneOf(network || m.networks[0], 'Network', m.networks) : null;
+    const feeCents = pm.depositFeeCents(m, amountCents);
+
+    if (m.deposit.mode === 'instant') {
+      // The provider charges amount + fee; the account is credited exactly `amount`.
+      const result = await this.payments.createDeposit({ userId: user.id, email: user.email, amountCents: amountCents + feeCents, method });
+      const id = await this.db.tx(async () => {
+        const depositId = await this.db.insert(
+          "INSERT INTO deposits (user_id, amount_cents, status, provider, provider_ref, method, fee_cents, reference, created_at) VALUES (?,?, 'pending', ?, ?, ?, ?, ?, ?)",
+          [user.id, amountCents, this.payments.name, result.reference, method, feeCents, pm.newReference('VT-D'), nowIso()]
+        );
+        await this.db.audit({ actorId: user.id, action: 'deposit.create', targetType: 'deposit', targetId: depositId, detail: { amountCents, method } });
+        return depositId;
+      });
+      if (result.status === 'succeeded') await this.confirmDeposit(result.reference, 'succeeded');
+      return { deposit: serializeDeposit(await this.db.get('SELECT * FROM deposits WHERE id = ?', [id])), checkoutUrl: result.checkoutUrl || null };
+    }
+
+    // Manual methods: issue instructions with a unique reference and wait for the money to arrive.
+    return this.db.tx(async () => {
+      await this.db.lockUser(user.id);
+      const { n } = await this.db.get("SELECT COUNT(*) AS n FROM deposits WHERE user_id = ? AND status = 'pending'", [user.id]);
+      if (Number(n) >= MAX_OPEN_MANUAL_DEPOSITS) throw new HttpError(400, 'You have too many open deposits. Complete or cancel one first.');
+      const reference = pm.newReference('VT-D');
+      const instructions = pm.depositInstructions(m, { reference, network: net, userId: user.id, config: this.config });
+      const id = await this.db.insert(
+        "INSERT INTO deposits (user_id, amount_cents, status, provider, provider_ref, method, fee_cents, reference, details, created_at) VALUES (?,?, 'pending', 'manual', ?, ?, ?, ?, ?, ?)",
+        [user.id, amountCents, reference, method, feeCents, reference, JSON.stringify(instructions), nowIso()]
       );
-      await this.db.audit({ actorId: user.id, action: 'deposit.create', targetType: 'deposit', targetId: depositId, detail: { amountCents } });
-      return depositId;
+      await this.db.audit({ actorId: user.id, action: 'deposit.create', targetType: 'deposit', targetId: id, detail: { amountCents, method, network: net } });
+      return { deposit: serializeDeposit(await this.db.get('SELECT * FROM deposits WHERE id = ?', [id])), checkoutUrl: null };
     });
-    if (result.status === 'succeeded') await this.confirmDeposit(result.reference, 'succeeded');
-    const deposit = serializeDeposit(await this.db.get('SELECT * FROM deposits WHERE id = ?', [id]));
-    return { deposit, checkoutUrl: result.checkoutUrl || null };
   }
 
   // Idempotent: safe to call repeatedly from provider webhooks.
@@ -61,17 +119,117 @@ class WalletService {
       if (d.status !== 'pending') return serializeDeposit(d);
       const next = status === 'succeeded' ? 'succeeded' : 'failed';
       await this.db.run('UPDATE deposits SET status = ?, completed_at = ? WHERE id = ?', [next, nowIso(), d.id]);
-      if (next === 'succeeded') await ledger.credit(this.db, d.user_id, d.amount_cents, 'deposit', { refType: 'deposit', refId: Number(d.id), memo: 'Deposit' });
+      if (next === 'succeeded') await this._creditDeposit(d);
       return serializeDeposit(await this.db.get('SELECT * FROM deposits WHERE id = ?', [d.id]));
     });
   }
 
-  async requestWithdrawal(user, { amount, destination, idempotencyKey }) {
-    const amountCents = toCents(v.positiveNumber(amount, 'amount'));
-    const dest = v.string(destination, 'Destination', { min: 3, max: 120 });
+  _creditDeposit(d) {
+    const m = pm.METHODS[d.method] || pm.METHODS.card;
+    return ledger.credit(this.db, d.user_id, d.amount_cents, 'deposit', { refType: 'deposit', refId: Number(d.id), memo: `Deposit · ${m.short}` });
+  }
+
+  async _ownPendingDeposit(user, id) {
+    const d = await this.db.get('SELECT * FROM deposits WHERE id = ?', [id]);
+    if (!d || Number(d.user_id) !== user.id) throw new HttpError(404, 'Deposit not found');
+    if (d.status !== 'pending') throw new HttpError(400, `Deposit is already ${d.status}`);
+    return d;
+  }
+
+  // User says "I've sent it": flags the deposit for the payments team.
+  markDepositSent(user, id) {
+    return this.db.tx(async () => {
+      await this.db.lockUser(user.id);
+      const d = await this._ownPendingDeposit(user, id);
+      if (!d.sent_at) await this.db.run('UPDATE deposits SET sent_at = ? WHERE id = ?', [nowIso(), id]);
+      await this.db.audit({ actorId: user.id, action: 'deposit.sent', targetType: 'deposit', targetId: id });
+      return serializeDeposit(await this.db.get('SELECT * FROM deposits WHERE id = ?', [id]));
+    });
+  }
+
+  cancelDeposit(user, id) {
+    return this.db.tx(async () => {
+      await this.db.lockUser(user.id);
+      await this._ownPendingDeposit(user, id);
+      await this.db.run("UPDATE deposits SET status = 'failed', review_note = 'Cancelled by you', completed_at = ? WHERE id = ?", [nowIso(), id]);
+      await this.db.audit({ actorId: user.id, action: 'deposit.cancel', targetType: 'deposit', targetId: id });
+      return serializeDeposit(await this.db.get('SELECT * FROM deposits WHERE id = ?', [id]));
+    });
+  }
+
+  // Payments team confirms money arrived (or rejects, e.g. wrong amount or no payment found).
+  async reviewDeposit(admin, id, { decision, note, receivedAmount }) {
+    v.oneOf(decision, 'decision', ['confirm', 'reject']);
+    const reviewNote = note ? v.string(note, 'note', { max: 300 }) : null;
+    const found = await this.db.get('SELECT user_id FROM deposits WHERE id = ?', [id]);
+    if (!found) throw new HttpError(404, 'Deposit not found');
+    return this.db.tx(async () => {
+      await this.db.lockUser(found.user_id);
+      const d = await this.db.get('SELECT * FROM deposits WHERE id = ?', [id]);
+      if (d.status !== 'pending') throw new HttpError(400, `Deposit is already ${d.status}`);
+      if (d.provider !== 'manual') throw new HttpError(400, 'Only manual deposits are confirmed by hand');
+      if (decision === 'reject') {
+        await this.db.run("UPDATE deposits SET status = 'failed', reviewed_by = ?, review_note = ?, completed_at = ? WHERE id = ?", [admin.id, reviewNote || 'Payment not received', nowIso(), id]);
+      } else {
+        // Credit what actually arrived if it differs from what the user said they would send.
+        if (receivedAmount !== undefined && receivedAmount !== null && receivedAmount !== '') {
+          const got = toCents(v.positiveNumber(receivedAmount, 'Received amount'));
+          if (got !== d.amount_cents) {
+            await this.db.run('UPDATE deposits SET amount_cents = ? WHERE id = ?', [got, id]);
+            d.amount_cents = got;
+          }
+        }
+        await this.db.run("UPDATE deposits SET status = 'succeeded', reviewed_by = ?, review_note = ?, completed_at = ? WHERE id = ?", [admin.id, reviewNote, nowIso(), id]);
+        await this._creditDeposit(d);
+      }
+      await this.db.audit({ actorId: admin.id, action: `deposit.${decision}`, targetType: 'deposit', targetId: id, detail: { note: reviewNote, amountCents: d.amount_cents } });
+      return serializeDeposit(await this.db.get('SELECT * FROM deposits WHERE id = ?', [id]));
+    });
+  }
+
+  // ---------- Payout accounts ----------
+
+  async listPayoutMethods(userId) {
+    return (await this.db.all('SELECT * FROM payout_methods WHERE user_id = ? AND deleted_at IS NULL ORDER BY id DESC', [userId])).map(serializePayoutMethod);
+  }
+
+  addPayoutMethod(user, { type, details }) {
+    const m = pm.getMethod(type);
+    if (!m.withdraw.enabled) throw new HttpError(400, m.withdraw.note || `${m.name} withdrawals are not available`);
+    const clean = pm.validatePayoutDetails(type, details || {});
+    const label = pm.payoutLabel(type, clean);
+    return this.db.tx(async () => {
+      await this.db.lockUser(user.id);
+      const existing = await this.db.all('SELECT * FROM payout_methods WHERE user_id = ? AND deleted_at IS NULL', [user.id]);
+      if (existing.length >= MAX_PAYOUT_METHODS) throw new HttpError(400, `You can save up to ${MAX_PAYOUT_METHODS} payout accounts`);
+      const dup = existing.find((p) => p.type === type && p.details === JSON.stringify(clean));
+      if (dup) return serializePayoutMethod(dup);
+      const id = await this.db.insert('INSERT INTO payout_methods (user_id, type, label, details, created_at) VALUES (?,?,?,?,?)', [
+        user.id, type, label, JSON.stringify(clean), nowIso(),
+      ]);
+      await this.db.audit({ actorId: user.id, action: 'payout_method.add', targetType: 'payout_method', targetId: id, detail: { type, label } });
+      return serializePayoutMethod(await this.db.get('SELECT * FROM payout_methods WHERE id = ?', [id]));
+    });
+  }
+
+  removePayoutMethod(user, id) {
+    return this.db.tx(async () => {
+      await this.db.lockUser(user.id);
+      const p = await this.db.get('SELECT * FROM payout_methods WHERE id = ? AND deleted_at IS NULL', [id]);
+      if (!p || Number(p.user_id) !== user.id) throw new HttpError(404, 'Payout account not found');
+      await this.db.run('UPDATE payout_methods SET deleted_at = ? WHERE id = ?', [nowIso(), id]);
+      await this.db.audit({ actorId: user.id, action: 'payout_method.remove', targetType: 'payout_method', targetId: id });
+      return { ok: true };
+    });
+  }
+
+  // ---------- Withdrawals ----------
+
+  async requestWithdrawal(user, { amount, payoutMethodId, idempotencyKey }) {
+    const amountCents = toCents(v.positiveNumber(amount, 'Amount'));
+    const pmId = v.id(payoutMethodId, 'Payout account');
     const key = v.optionalKey(idempotencyKey, 'idempotencyKey');
     const { minWithdrawalCents, dailyWithdrawalCents } = this.config.limits;
-    if (amountCents < minWithdrawalCents) throw new HttpError(400, `Minimum withdrawal is $${minWithdrawalCents / 100}`);
 
     return this.db.tx(async () => {
       await this.db.lockUser(user.id);
@@ -79,20 +237,33 @@ class WalletService {
         const existing = await this.db.get('SELECT * FROM withdrawals WHERE user_id = ? AND idempotency_key = ?', [user.id, key]);
         if (existing) return serializeWithdrawal(existing);
       }
+      const p = await this.db.get('SELECT * FROM payout_methods WHERE id = ? AND deleted_at IS NULL', [pmId]);
+      if (!p || Number(p.user_id) !== user.id) throw new HttpError(400, 'Choose one of your saved payout accounts');
+      const m = pm.getMethod(p.type);
+      if (!m.withdraw.enabled) throw new HttpError(400, `${m.name} withdrawals are not available`);
+      const details = parseJson(p.details, {});
+      const min = Math.max(m.withdraw.minCents, minWithdrawalCents);
+      if (amountCents < min) throw new HttpError(400, `Minimum ${m.short.toLowerCase()} withdrawal is $${min / 100}`);
+      const feeCents = pm.withdrawalFeeCents(m, amountCents, details);
+      if (amountCents <= feeCents) throw new HttpError(400, 'Amount must be more than the fee');
+
+      const { n } = await this.db.get("SELECT COUNT(*) AS n FROM withdrawals WHERE user_id = ? AND status = 'pending'", [user.id]);
+      if (Number(n) >= MAX_PENDING_WITHDRAWALS) throw new HttpError(400, 'You have too many withdrawals waiting for review');
       const { total } = await this.db.get(
         `SELECT COALESCE(SUM(amount_cents),0) AS total FROM withdrawals
          WHERE user_id = ? AND status IN ('pending','completed') AND created_at >= ?`,
         [user.id, nowIso(-DAY_MS)]
       );
       if (Number(total) + amountCents > dailyWithdrawalCents)
-        throw new HttpError(400, `Daily withdrawal limit is $${dailyWithdrawalCents / 100}`, 'LIMIT_EXCEEDED');
+        throw new HttpError(400, `Daily withdrawal limit is $${(dailyWithdrawalCents / 100).toLocaleString('en-US')}`, 'LIMIT_EXCEEDED');
 
+      const reference = pm.newReference('VT-W');
       const id = await this.db.insert(
-        "INSERT INTO withdrawals (user_id, amount_cents, destination, status, idempotency_key, created_at) VALUES (?,?,?, 'pending', ?, ?)",
-        [user.id, amountCents, dest, key, nowIso()]
+        "INSERT INTO withdrawals (user_id, amount_cents, destination, status, idempotency_key, method, payout_method_id, fee_cents, reference, created_at) VALUES (?,?,?, 'pending', ?, ?, ?, ?, ?, ?)",
+        [user.id, amountCents, p.label, key, p.type, pmId, feeCents, reference, nowIso()]
       );
-      await ledger.hold(this.db, user.id, amountCents, 'withdrawal_hold', { refType: 'withdrawal', refId: id, memo: 'Withdrawal requested' });
-      await this.db.audit({ actorId: user.id, action: 'withdrawal.request', targetType: 'withdrawal', targetId: id, detail: { amountCents } });
+      await ledger.hold(this.db, user.id, amountCents, 'withdrawal_hold', { refType: 'withdrawal', refId: id, memo: `Withdrawal requested · ${m.short}` });
+      await this.db.audit({ actorId: user.id, action: 'withdrawal.request', targetType: 'withdrawal', targetId: id, detail: { amountCents, feeCents, method: p.type } });
       return serializeWithdrawal(await this.db.get('SELECT * FROM withdrawals WHERE id = ?', [id]));
     });
   }
@@ -125,9 +296,14 @@ class WalletService {
         await ledger.release(this.db, w.user_id, w.amount_cents, 'withdrawal_release', { ...ref, memo: 'Withdrawal rejected' });
         await this.db.run("UPDATE withdrawals SET status = 'rejected', reviewed_by = ?, review_note = ?, reviewed_at = ? WHERE id = ?", [admin.id, reviewNote, nowIso(), id]);
       } else {
-        const payout = await this.payments.createPayout({ withdrawalId: id, amountCents: w.amount_cents, destination: w.destination });
+        const p = w.payout_method_id ? await this.db.get('SELECT * FROM payout_methods WHERE id = ?', [w.payout_method_id]) : null;
+        const fee = Number(w.fee_cents || 0);
+        const payout = await this.payments.createPayout({
+          withdrawalId: id, amountCents: w.amount_cents - fee, method: w.method, destination: w.destination, details: p ? parseJson(p.details, {}) : null,
+        });
         if (payout.status !== 'completed') throw new HttpError(502, 'Payout failed at the payment provider');
-        await ledger.consumeHeld(this.db, w.user_id, w.amount_cents, 'withdrawal', { ...ref, memo: `Withdrawal to ${w.destination}` });
+        const memo = fee ? `Withdrawal to ${w.destination} (incl. $${(fee / 100).toFixed(2)} fee)` : `Withdrawal to ${w.destination}`;
+        await ledger.consumeHeld(this.db, w.user_id, w.amount_cents, 'withdrawal', { ...ref, memo });
         await this.db.run(
           "UPDATE withdrawals SET status = 'completed', provider = ?, provider_ref = ?, reviewed_by = ?, review_note = ?, reviewed_at = ? WHERE id = ?",
           [this.payments.name, payout.reference, admin.id, reviewNote, nowIso(), id]
@@ -138,17 +314,26 @@ class WalletService {
     });
   }
 
+  // ---------- Lists ----------
+
   async listDeposits(userId) {
     return (await this.db.all('SELECT * FROM deposits WHERE user_id = ? ORDER BY id DESC LIMIT 100', [userId])).map(serializeDeposit);
   }
 
   async listWithdrawals(userId) {
-    return (await this.db.all('SELECT * FROM withdrawals WHERE user_id = ? ORDER BY id DESC LIMIT 100', [userId])).map(serializeWithdrawal);
+    return (await this.db.all('SELECT * FROM withdrawals WHERE user_id = ? ORDER BY id DESC LIMIT 100', [userId])).map((w) => serializeWithdrawal(w));
+  }
+
+  async listAllDeposits(status) {
+    const sql = `SELECT d.*, u.email FROM deposits d JOIN users u ON u.id = d.user_id ${status ? 'WHERE d.status = ?' : ''} ORDER BY d.id DESC LIMIT 200`;
+    return (await this.db.all(sql, status ? [status] : [])).map(serializeDeposit);
   }
 
   async listAllWithdrawals(status) {
-    const sql = `SELECT w.*, u.email FROM withdrawals w JOIN users u ON u.id = w.user_id ${status ? 'WHERE w.status = ?' : ''} ORDER BY w.id DESC LIMIT 200`;
-    return (await this.db.all(sql, status ? [status] : [])).map(serializeWithdrawal);
+    const sql = `SELECT w.*, u.email, p.details AS pm_details, p.created_at AS pm_created_at
+      FROM withdrawals w JOIN users u ON u.id = w.user_id LEFT JOIN payout_methods p ON p.id = w.payout_method_id
+      ${status ? 'WHERE w.status = ?' : ''} ORDER BY w.id DESC LIMIT 200`;
+    return (await this.db.all(sql, status ? [status] : [])).map((w) => serializeWithdrawal(w, { full: true }));
   }
 
   async transactions(userId) {

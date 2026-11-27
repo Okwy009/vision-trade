@@ -111,10 +111,12 @@ test('withdraw part, top up, then close returns everything to cash', async () =>
 
 test('admin sees pending withdrawals ordered by tier', async () => {
   const small = await newUser('small@example.com', 500);
-  await small('POST', '/wallet/withdrawals', { amount: 50, destination: 'Bank ****1111' });
+  const smallPm = (await small('POST', '/wallet/payout-methods', { type: 'bank_ng', details: { bankName: 'Access Bank', accountNumber: '0000001111', accountName: 'Test User' } })).body.payoutMethod.id;
+  await small('POST', '/wallet/withdrawals', { amount: 50, payoutMethodId: smallPm });
   const big = await newUser('big@example.com', 120_000);
   await big('POST', '/invest', { portfolio: 'balanced', amount: 110_000 });
-  await big('POST', '/wallet/withdrawals', { amount: 50, destination: 'Bank ****2222' });
+  const bigPm = (await big('POST', '/wallet/payout-methods', { type: 'bank_ng', details: { bankName: 'Access Bank', accountNumber: '0000002222', accountName: 'Test User' } })).body.payoutMethod.id;
+  await big('POST', '/wallet/withdrawals', { amount: 50, payoutMethodId: bigPm });
 
   const admin = client();
   await admin('POST', '/auth/login', { email: 'admin@test.local', password: 'adminpass1' });

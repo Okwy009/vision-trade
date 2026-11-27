@@ -37,8 +37,8 @@ Vision Trade shares login with the Neodrive / Vision Enterprise site through **S
 | Trading | Market orders by USD amount or quantity; limit orders that hold funds/units until filled or cancelled; fractional quantities; per-instrument commission + spread |
 | Portfolio | Equity, available/held cash, positions with average cost, unrealised and realised P&L, all-time P&L vs net deposits |
 | Invest | Recurring buys (auto-invest / dollar-cost averaging): hourly, daily, weekly, monthly; pause/resume/delete |
-| Wallet | Deposits (instant in simulation), withdrawal requests that hold funds pending admin review, cancellable while pending; full transaction history |
-| Admin | Overview stats, approve/reject withdrawals (with note), suspend/reactivate users, audit log API |
+| Wallet | Four methods: Nigerian bank transfer, card (instant, 1.5% fee), USDT (TRC20/ERC20) and international wire. Bank/wire/USDT deposits get payment instructions with a unique reference and are credited when an admin confirms receipt. Withdrawals go only to saved payout accounts (validated NUBAN / USDT address / SWIFT+IBAN), show the fee and amount received up front, are held until an admin approves, and can be cancelled while under review. Cards are deposit-only. |
+| Admin | Overview stats, deposits-to-confirm queue (credit the amount actually received), withdrawal queue with full payout details, fees and a "new account" flag, suspend/reactivate users, audit log API |
 
 ## Architecture
 
@@ -97,7 +97,11 @@ All write endpoints need `Content-Type: application/json`. Money in responses is
 | GET | `/api/orders?status=&limit=` | |
 | POST | `/api/orders` | `{ symbol, side: buy\|sell, type: market\|limit, quantity \| amount, limitPrice?, clientOrderId? }` |
 | DELETE | `/api/orders/:id` | cancel an open order |
-| GET | `/api/wallet` | balances, deposits, withdrawals, transactions, limits |
+| GET | `/api/wallet` | balances, deposits, withdrawals, payout accounts, methods catalog, transactions, limits |
+| POST | `/api/wallet/deposits` | `{ method: bank_ng\|card\|crypto_usdt\|wire_usd, amount, network? }` |
+| POST / DELETE | `/api/wallet/deposits/:id/sent`, `/api/wallet/deposits/:id` | user marks a manual deposit as sent / cancels it |
+| POST / DELETE | `/api/wallet/payout-methods`, `/api/wallet/payout-methods/:id` | `{ type, details }` save or remove a payout account |
+| GET / POST | `/api/admin/deposits?status=pending`, `/api/admin/deposits/:id/review` | `{ decision: confirm\|reject, receivedAmount?, note? }` |
 | POST | `/api/wallet/deposits` | `{ amount }` (USD) |
 | POST | `/api/wallet/withdrawals` | `{ amount, destination, idempotencyKey? }` |
 | DELETE | `/api/wallet/withdrawals/:id` | cancel while pending |

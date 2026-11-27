@@ -535,60 +535,231 @@ views.orders = async (main) => {
   return {};
 };
 
+// ---------- Wallet: deposits, withdrawals, payout accounts ----------
+const walletUi = { tab: 'deposit', method: 'card', payoutType: 'bank_ng', openDeposit: null };
+const METHOD_ICONS = {
+  bank_ng: '<path d="M3 10h18M5 10v8m4-8v8m6-8v8m4-8v8M3 20h18M12 3l9 5H3z"/>',
+  card: '<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M2 10h20M6 15h4"/>',
+  crypto_usdt: '<circle cx="12" cy="12" r="9"/><path d="M8 8h8M12 8v9M8.5 11.5c2 .8 5 .8 7 0"/>',
+  wire_usd: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.5 3.5 5.5 3.5 9s-1 6.5-3.5 9c-2.5-2.5-3.5-5.5-3.5-9s1-6.5 3.5-9z"/>',
+};
+const methodIcon = (id) => raw(`<svg class="pm-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${METHOD_ICONS[id] || ''}</svg>`);
+const feeText = (f, kind) => {
+  const parts = [];
+  if (f.feeBps) parts.push(`${f.feeBps / 100}%`);
+  if (f.networkFeeCents) parts.push('network fee ' + Object.entries(f.networkFeeCents).map(([n, c]) => `${fmt.usd(c)} ${n}`).join(' / '));
+  else if (f.feeFixedCents) parts.push(fmt.usd(f.feeFixedCents));
+  return parts.length ? parts.join(' + ') : (kind === 'deposit' ? 'Free' : 'No fee');
+};
+const calcFee = (f, cents, network) => Math.ceil((cents * (f.feeBps || 0)) / 10_000) + (f.networkFeeCents && network ? f.networkFeeCents[network] : f.feeFixedCents || 0);
+
+function depositStatus(d) {
+  if (d.status === 'succeeded') return ['completed', 'Completed'];
+  if (d.status === 'failed') return d.reviewNote === 'Cancelled by you' ? ['cancelled', 'Cancelled'] : ['failed', 'Failed'];
+  return d.sentAt ? ['pending', 'Checking payment'] : ['pending', 'Awaiting payment'];
+}
+function withdrawalStatus(w) {
+  return { pending: ['pending', 'Under review'], completed: ['completed', 'Paid out'], rejected: ['rejected', 'Rejected'], cancelled: ['cancelled', 'Cancelled'] }[w.status] || [w.status, w.status];
+}
+const statusBadge = ([cls, label]) => html`<span class="badge ${cls}">${label}</span>`;
+
+function instructionsBlock(d, methodName) {
+  return html`<div class="dep-open" data-open-dep="${d.id}">
+    <div class="row"><strong>${methodName}</strong> · <span class="num">${fmt.usd(d.amountCents)}</span><span class="spacer"></span>${statusBadge(depositStatus(d))}</div>
+    <p class="small muted">${d.sentAt ? 'Thanks. We are checking for your payment and will credit your account as soon as it is confirmed.' : 'Send exactly this amount using the details below. Always include the reference so we can match your payment.'}</p>
+    <div class="kv">${d.instructions.map(([k, val]) => html`<div><span class="muted">${k}</span><span class="num">${val}</span>${k === 'Important' ? '' : html`<button type="button" class="small" data-copy="${val}">Copy</button>`}</div>`)}</div>
+    <p class="small warn-text">Demo mode: these are not real payment details. Do not send real money.</p>
+    <div class="row">${d.sentAt ? '' : html`<button class="primary small" data-sent="${d.id}">I've sent the payment</button>`}<button class="small" data-cancel-dep="${d.id}">Cancel deposit</button></div>
+  </div>`;
+}
+
+function payoutFields(type, banks) {
+  if (type === 'bank_ng') return html`
+    <div class="field"><label>Bank</label><select name="bankName" required><option value="">Choose your bank</option>${banks.map((b) => html`<option>${b}</option>`)}</select></div>
+    <div class="field"><label>Account number (10 digits)</label><input name="accountNumber" inputmode="numeric" pattern="[0-9 ]{10,13}" maxlength="13" required placeholder="0123456789"></div>
+    <div class="field"><label>Account name</label><input name="accountName" required minlength="3" maxlength="80" value="${state.user.name}"><div class="small muted">Must be an account in your own name.</div></div>`;
+  if (type === 'crypto_usdt') return html`
+    <div class="field"><label>Network</label><select name="network"><option value="TRC20">TRON (TRC20) — lower fee</option><option value="ERC20">Ethereum (ERC20)</option></select></div>
+    <div class="field"><label>USDT wallet address</label><input name="address" required spellcheck="false" autocomplete="off" placeholder="T… or 0x…"><div class="small muted">Double-check the address and network. Crypto sent to a wrong address cannot be recovered.</div></div>`;
+  return html`
+    <div class="field"><label>Beneficiary name</label><input name="beneficiaryName" required minlength="3" maxlength="80" value="${state.user.name}"></div>
+    <div class="field"><label>Bank name</label><input name="bankName" required maxlength="80"></div>
+    <div class="grid cols-2 tight"><div class="field"><label>SWIFT / BIC</label><input name="swift" required maxlength="11" placeholder="e.g. BARCGB22"></div>
+    <div class="field"><label>Bank country</label><input name="country" required maxlength="56"></div></div>
+    <div class="field"><label>Account number or IBAN</label><input name="accountNumber" required maxlength="40"></div>`;
+}
+
 views.wallet = async (main) => {
   const load = async () => {
     const w = await api('GET', '/wallet');
-    const L = w.limits;
-    main.innerHTML = html`
-      <div class="top"><h1>Wallet</h1></div>
-      <div class="grid cols-4">
-        <div class="card stat"><div class="label">Available</div><div class="value num">${fmt.usd(w.balances.cashCents)}</div></div>
-        <div class="card stat"><div class="label">On hold</div><div class="value num">${fmt.usd(w.balances.heldCents)}</div><div class="small muted">Open orders &amp; pending withdrawals</div></div>
-        <div class="card stat"><div class="label">Deposit limit</div><div class="value num">${fmt.usd(L.maxDepositCents)}</div><div class="small muted">per deposit</div></div>
-        <div class="card stat"><div class="label">Withdrawal limit</div><div class="value num">${fmt.usd(L.dailyWithdrawalCents)}</div><div class="small muted">per 24 hours</div></div>
+    const M = Object.fromEntries(w.methods.map((m) => [m.id, m]));
+    const pendingDeps = w.deposits.filter((d) => d.status === 'pending' && d.method !== 'card');
+    const pendingDepCents = pendingDeps.reduce((t, d) => t + d.amountCents, 0);
+    const tab = walletUi.tab;
+    const sel = M[walletUi.method] || M.card;
+    const withdrawable = w.methods.filter((m) => m.withdraw.enabled);
+    const history = [
+      ...w.deposits.map((d) => ({ kind: 'Deposit', at: d.createdAt, x: d, st: depositStatus(d), sign: 1 })),
+      ...w.withdrawals.map((x) => ({ kind: 'Withdrawal', at: x.createdAt, x, st: withdrawalStatus(x), sign: -1 })),
+    ].sort((a, b) => (a.at < b.at ? 1 : -1));
+
+    const depositTab = html`
+      ${pendingDeps.length ? html`<div class="card"><h2>Open deposits</h2><div class="stack">${pendingDeps.map((d) => instructionsBlock(d, M[d.method]?.name || d.method))}</div></div>` : ''}
+      <div class="card">
+        <h2>Choose how to deposit</h2>
+        <div class="pm-grid">${w.methods.filter((m) => m.deposit.enabled).map((m) => html`
+          <button type="button" class="pm-card ${m.id === sel.id ? 'on' : ''}" data-method="${m.id}">${methodIcon(m.id)}<span class="pm-name">${m.name}</span>
+            <span class="small muted">${m.deposit.eta}</span><span class="small">Fee: ${feeText(m.deposit, 'deposit')}</span></button>`)}</div>
       </div>
-      <div class="grid cols-2">
-        <form class="card" id="depForm">
-          <h2>Deposit</h2>
-          <p class="small muted">Payment provider: <strong>${w.paymentsProvider}</strong>. Simulated deposits are credited instantly.</p>
-          <div class="field"><label>Amount (USD)</label><input name="amount" type="number" min="${L.minDepositCents / 100}" max="${L.maxDepositCents / 100}" step="0.01" required></div>
-          <div class="row wrap small">${[100, 1000, 10000].map((a) => html`<button type="button" class="small" data-dep="${a}">$${a.toLocaleString()}</button>`)}</div>
-          <div class="field"><button class="primary" type="submit">Deposit</button></div>
-        </form>
+      <form class="card" id="depForm">
+        <h2>Deposit by ${sel.short.toLowerCase()}</h2>
+        <p class="small muted">${sel.blurb}${sel.deposit.note ? ' ' + sel.deposit.note : ''}</p>
+        <div class="grid cols-2">
+          <div>
+            <div class="field"><label>Amount (USD)</label><input name="amount" type="number" min="${sel.deposit.minCents / 100}" max="${sel.deposit.maxCents / 100}" step="0.01" required placeholder="${'Min $' + sel.deposit.minCents / 100}"></div>
+            <div class="row wrap small field">${[100, 500, 1000, 5000].filter((a) => a * 100 >= sel.deposit.minCents).map((a) => html`<button type="button" class="small" data-dep="${a}">$${a.toLocaleString()}</button>`)}</div>
+            ${sel.networks ? html`<div class="field"><label>Network</label><select name="network">${sel.networks.map((n) => html`<option value="${n}">${n === 'TRC20' ? 'TRON (TRC20)' : 'Ethereum (ERC20)'}</option>`)}</select></div>` : ''}
+          </div>
+          <div class="summary" id="depSummary"></div>
+        </div>
+        <div class="field"><button class="primary" type="submit">${sel.deposit.mode === 'instant' ? 'Pay with card' : 'Get payment details'}</button></div>
+        ${sel.id === 'card' ? html`<p class="small muted">Demo mode: no card details are taken. With a live provider you would complete payment on its secure page.</p>` : ''}
+      </form>`;
+
+    const withdrawTab = w.payoutMethods.length
+      ? html`<div class="grid cols-2">
         <form class="card" id="wdForm">
           <h2>Withdraw</h2>
-          <p class="small muted">Funds are held while an administrator reviews the request.</p>
-          <div class="field"><label>Amount (USD)</label><input name="amount" type="number" min="${L.minWithdrawalCents / 100}" step="0.01" required></div>
-          <div class="field"><label>Destination</label><input name="destination" required minlength="3" maxlength="120" placeholder="e.g. Demo Bank ****1234"></div>
-          <div class="field"><button type="submit">Request withdrawal</button></div>
+          <div class="field"><label>Pay to</label><div class="stack-tight">${w.payoutMethods.map((p, i) => html`
+            <label class="pm-radio"><input type="radio" name="payoutMethodId" value="${p.id}" ${i === 0 ? 'checked' : ''} class="chk">${methodIcon(p.type)}<span>${p.label}<span class="small muted block">${M[p.type]?.name} · ${M[p.type]?.withdraw.eta}</span></span></label>`)}</div>
+            <button type="button" class="link small" data-goto-tab="accounts">+ Add another payout account</button></div>
+          <div class="field"><label>Amount (USD)</label><div class="row"><input name="amount" type="number" min="1" step="0.01" required><button type="button" class="small" id="wdMax">Max</button></div>
+            <div class="small muted">Available: ${fmt.usd(w.balances.cashCents)}</div></div>
+          <div class="summary field" id="wdSummary"></div>
+          <div class="field"><button class="primary" type="submit">Request withdrawal</button></div>
         </form>
-      </div>
-      <div class="card"><h2>Withdrawals</h2>${
-        w.withdrawals.length
-          ? html`<div class="table-wrap"><table><thead><tr><th>Requested</th><th class="right">Amount</th><th>Destination</th><th>Status</th><th>Note</th><th></th></tr></thead><tbody>${w.withdrawals.map(
-              (x) => html`<tr><td class="small muted">${fmt.date(x.createdAt)}</td><td class="right num">${fmt.usd(x.amountCents)}</td><td>${x.destination}</td><td>${badge(x.status)}</td><td class="small muted">${x.reviewNote || ''}</td>
-                <td>${x.status === 'pending' ? html`<button class="small" data-cw="${x.id}">Cancel</button>` : ''}</td></tr>`
-            )}</tbody></table></div>`
-          : html`<div class="empty">No withdrawals yet.</div>`
+        <div class="card"><h2>How withdrawals work</h2><div class="small muted stack">
+          <div>1. You request a withdrawal. The amount moves to <strong>On hold</strong> straight away.</div>
+          <div>2. Our team reviews every request, usually within one business day. Higher tiers are reviewed first.</div>
+          <div>3. Once approved, we pay out to your account. Any fee is taken from the amount, so you see exactly what you will receive before you confirm.</div>
+          <div>You can cancel while a request is under review. Limit: ${fmt.usd(w.dailyWithdrawalCents)} per 24 hours. Cards are deposit-only.</div></div></div>
+      </div>`
+      : html`<div class="card empty-state"><h2>Add a payout account first</h2><p class="muted">Withdrawals are paid to a bank account, USDT wallet or by international wire in your name.</p><button class="primary" data-goto-tab="accounts">Add payout account</button></div>`;
+
+    const accountsTab = html`<div class="grid cols-2">
+      <div class="card"><h2>Your payout accounts</h2>${
+        w.payoutMethods.length
+          ? html`<div class="stack-tight">${w.payoutMethods.map((p) => html`<div class="pm-row">${methodIcon(p.type)}<span>${p.label}<span class="small muted block">${M[p.type]?.name} · added ${fmt.date(p.createdAt)}</span></span><span class="spacer"></span><button class="small" data-del-pm="${p.id}">Remove</button></div>`)}</div>`
+          : html`<div class="empty">No payout accounts yet.</div>`
       }</div>
-      <div class="card"><h2>Transactions</h2>${
+      <form class="card" id="pmForm">
+        <h2>Add a payout account</h2>
+        <div class="field"><div class="seg">${withdrawable.map((m) => html`<button type="button" data-ptype="${m.id}" class="${walletUi.payoutType === m.id ? 'on' : ''}">${m.short}</button>`)}</div></div>
+        ${payoutFields(walletUi.payoutType, w.banks)}
+        <div class="field"><button class="primary" type="submit">Save account</button></div>
+        <p class="small muted">For your security, withdrawals only go to accounts you save here, and new accounts get an extra check.</p>
+      </form></div>`;
+
+    const historyTab = html`
+      <div class="card"><h2>Deposits &amp; withdrawals</h2>${
+        history.length
+          ? html`<div class="table-wrap"><table><thead><tr><th>Date</th><th>Type</th><th>Method</th><th>Reference</th><th class="right">Amount</th><th class="right">Fee</th><th>Status</th><th></th></tr></thead><tbody>${history.map(({ kind, x, st, sign }) => html`
+              <tr><td class="small muted">${fmt.date(x.createdAt)}</td><td>${kind}</td><td>${M[x.method]?.short || x.method}${x.destination ? html`<div class="small muted">${x.destination}</div>` : ''}</td>
+                <td class="num small">${x.reference}</td><td class="right num ${sign > 0 ? 'up' : ''}">${sign > 0 ? '+' : '−'}${fmt.usd(x.amountCents)}</td>
+                <td class="right num small">${x.feeCents ? fmt.usd(x.feeCents) : '—'}</td><td>${statusBadge(st)}${x.reviewNote && x.reviewNote !== 'Cancelled by you' ? html`<div class="small muted">${x.reviewNote}</div>` : ''}</td>
+                <td class="right">${kind === 'Withdrawal' && x.status === 'pending' ? html`<button class="small" data-cw="${x.id}">Cancel</button>` : kind === 'Deposit' && x.status === 'pending' && x.method !== 'card' ? html`<button class="small" data-view-dep="${x.id}">Details</button>` : ''}</td></tr>`)}</tbody></table></div>`
+          : html`<div class="empty">Nothing yet.</div>`
+      }</div>
+      <div class="card"><h2>Cash ledger</h2>${
         w.transactions.length
           ? html`<div class="table-wrap"><table><thead><tr><th>Time</th><th>Type</th><th>Details</th><th class="right">Amount</th></tr></thead><tbody>${w.transactions.map(
               (t) => html`<tr><td class="small muted">${fmt.date(t.createdAt)}</td><td>${t.kind.replace(/_/g, ' ')}</td><td class="small">${t.memo || ''}</td><td class="right num ${fmt.cls(t.amountCents)}">${fmt.signedUsd(t.amountCents)}</td></tr>`
             )}</tbody></table></div>`
           : html`<div class="empty">No transactions yet.</div>`
-      }</div>`.s;
+      }</div>`;
 
-    const dep = $('#depForm', main);
-    $$('[data-dep]', main).forEach((b) => (b.onclick = () => (dep.amount.value = b.dataset.dep)));
-    onSubmit(dep, async (d) => { await api('POST', '/wallet/deposits', { amount: d.amount }); toast(`Deposited ${usdFmt.format(d.amount)}`); load(); });
-    onSubmit($('#wdForm', main), async (d) => {
-      await api('POST', '/wallet/withdrawals', { ...d, idempotencyKey: uid() });
-      toast('Withdrawal requested — pending review'); load();
-    });
-    $$('[data-cw]', main).forEach((b) => (b.onclick = async () => {
-      try { await api('DELETE', `/wallet/withdrawals/${b.dataset.cw}`); toast('Withdrawal cancelled'); load(); } catch (err) { toast(err.message, true); }
+    main.innerHTML = html`
+      <div class="top"><h1>Wallet</h1></div>
+      <div class="grid cols-4">
+        <div class="card stat"><div class="label">Available</div><div class="value num">${fmt.usd(w.balances.cashCents)}</div><div class="small muted">Ready to trade or withdraw</div></div>
+        <div class="card stat"><div class="label">On hold</div><div class="value num">${fmt.usd(w.balances.heldCents)}</div><div class="small muted">Open orders &amp; withdrawals under review</div></div>
+        <div class="card stat"><div class="label">Incoming</div><div class="value num">${fmt.usd(pendingDepCents)}</div><div class="small muted">${pendingDeps.length} deposit${pendingDeps.length === 1 ? '' : 's'} not yet received</div></div>
+        <div class="card stat"><div class="label">Withdrawal limit</div><div class="value num">${fmt.usd(w.dailyWithdrawalCents)}</div><div class="small muted">per 24 hours</div></div>
+      </div>
+      <div class="tabs wallet-tabs">${[['deposit', 'Deposit'], ['withdraw', 'Withdraw'], ['accounts', 'Payout accounts'], ['history', 'History']].map(([k, label]) => html`<button data-tab="${k}" class="${tab === k ? 'on' : ''}">${label}</button>`)}</div>
+      ${tab === 'deposit' ? depositTab : tab === 'withdraw' ? withdrawTab : tab === 'accounts' ? accountsTab : historyTab}`.s;
+
+    // Tabs
+    $$('[data-tab]', main).forEach((b) => (b.onclick = () => { walletUi.tab = b.dataset.tab; load(); }));
+    $$('[data-goto-tab]', main).forEach((b) => (b.onclick = (e) => { e.preventDefault(); walletUi.tab = b.dataset.gotoTab; load(); }));
+    $$('[data-copy]', main).forEach((b) => (b.onclick = async () => {
+      try { await navigator.clipboard.writeText(b.dataset.copy); toast('Copied'); } catch { toast('Copy failed — select the text instead', true); }
     }));
+    const act = (sel, fn) => $$(sel, main).forEach((b) => (b.onclick = async () => { b.disabled = true; try { await fn(b); } catch (err) { toast(err.message, true); b.disabled = false; } }));
+    act('[data-sent]', async (b) => { await api('POST', `/wallet/deposits/${b.dataset.sent}/sent`, {}); toast('Thanks — we will credit you once the payment is confirmed'); load(); });
+    act('[data-cancel-dep]', async (b) => { if (!confirm('Cancel this deposit? Do not cancel if you have already sent the money.')) { b.disabled = false; return; } await api('DELETE', `/wallet/deposits/${b.dataset.cancelDep}`); toast('Deposit cancelled'); load(); });
+    act('[data-view-dep]', async () => { walletUi.tab = 'deposit'; load(); });
+    act('[data-cw]', async (b) => { await api('DELETE', `/wallet/withdrawals/${b.dataset.cw}`); toast('Withdrawal cancelled — funds are available again'); load(); });
+    act('[data-del-pm]', async (b) => { if (!confirm('Remove this payout account?')) { b.disabled = false; return; } await api('DELETE', `/wallet/payout-methods/${b.dataset.delPm}`); toast('Payout account removed'); load(); });
+
+    if (tab === 'deposit') {
+      $$('[data-method]', main).forEach((b) => (b.onclick = () => { walletUi.method = b.dataset.method; load(); }));
+      const form = $('#depForm', main);
+      const summary = () => {
+        const cents = Math.round(Number(form.amount.value || 0) * 100);
+        const fee = calcFee(sel.deposit, cents);
+        $('#depSummary', main).innerHTML = html`
+          <div><span class="muted">Method</span><span>${sel.name}</span></div>
+          <div><span class="muted">You send</span><span class="num">${fmt.usd(cents + fee)}</span></div>
+          <div><span class="muted">Fee</span><span class="num">${fee ? fmt.usd(fee) : 'Free'}</span></div>
+          <div><span class="muted">Credited to your account</span><strong class="num">${fmt.usd(cents)}</strong></div>
+          <div><span class="muted">Arrives</span><span>${sel.deposit.eta}</span></div>
+          <div><span class="muted">Limits</span><span class="num">${fmt.usd(sel.deposit.minCents)} – ${fmt.usd(sel.deposit.maxCents)}</span></div>`.s;
+      };
+      form.amount.oninput = summary; summary();
+      $$('[data-dep]', main).forEach((b) => (b.onclick = () => { form.amount.value = b.dataset.dep; summary(); }));
+      onSubmit(form, async (d) => {
+        const r = await api('POST', '/wallet/deposits', { method: sel.id, amount: d.amount, network: d.network });
+        if (r.deposit.status === 'succeeded') { toast(`${fmt.usd(r.deposit.amountCents)} added to your account`); walletUi.tab = 'history'; }
+        else toast('Payment details ready — send the transfer and include your reference');
+        load();
+      });
+    }
+
+    if (tab === 'withdraw' && w.payoutMethods.length) {
+      const form = $('#wdForm', main);
+      const byId = Object.fromEntries(w.payoutMethods.map((p) => [String(p.id), p]));
+      const summary = () => {
+        const p = byId[form.payoutMethodId.value] || w.payoutMethods[0];
+        const m = M[p.type];
+        const network = (p.label.match(/USDT (TRC20|ERC20)/) || [])[1];
+        const cents = Math.round(Number(form.amount.value || 0) * 100);
+        const fee = calcFee(m.withdraw, cents, network);
+        $('#wdSummary', main).innerHTML = html`
+          <div><span class="muted">Withdraw</span><span class="num">${fmt.usd(cents)}</span></div>
+          <div><span class="muted">Fee</span><span class="num">${fee ? fmt.usd(fee) : 'No fee'}</span></div>
+          <div><span class="muted">You receive</span><strong class="num">${fmt.usd(Math.max(0, cents - fee))}</strong></div>
+          <div><span class="muted">Minimum</span><span class="num">${fmt.usd(m.withdraw.minCents)}</span></div>
+          <div><span class="muted">Arrives</span><span>${m.withdraw.eta}</span></div>`.s;
+      };
+      form.amount.oninput = summary;
+      $$('input[name=payoutMethodId]', form).forEach((r) => (r.onchange = summary));
+      $('#wdMax', main).onclick = () => { form.amount.value = (w.balances.cashCents / 100).toFixed(2); summary(); };
+      summary();
+      onSubmit(form, async (d) => {
+        const r = await api('POST', '/wallet/withdrawals', { amount: d.amount, payoutMethodId: Number(d.payoutMethodId), idempotencyKey: uid() });
+        toast(`Withdrawal ${r.withdrawal.reference} sent for review`);
+        walletUi.tab = 'history'; load();
+      });
+    }
+
+    if (tab === 'accounts') {
+      $$('[data-ptype]', main).forEach((b) => (b.onclick = () => { walletUi.payoutType = b.dataset.ptype; load(); }));
+      onSubmit($('#pmForm', main), async (d) => {
+        await api('POST', '/wallet/payout-methods', { type: walletUi.payoutType, details: d });
+        toast('Payout account saved'); walletUi.tab = 'withdraw'; load();
+      });
+    }
   };
   await load();
   return {};
@@ -641,15 +812,18 @@ views.invest = async (main) => {
 views.admin = async (main) => {
   if (state.user.role !== 'admin') { location.hash = '#/dashboard'; return {}; }
   const load = async () => {
-    const [o, { withdrawals }, { users }, an, { tickets }] = await Promise.all([
+    const [o, { withdrawals }, { users }, an, { tickets }, { deposits: pendingDeps }] = await Promise.all([
       api('GET', '/admin/overview'), api('GET', '/admin/withdrawals'), api('GET', '/admin/users'), api('GET', '/admin/analytics?days=30'), api('GET', '/admin/support'),
+      api('GET', '/admin/deposits?status=pending'),
     ]);
+    const METHOD_SHORT = { bank_ng: 'Bank (NG)', card: 'Card', crypto_usdt: 'USDT', wire_usd: 'Wire' };
+    const detailRows = (d) => (d ? Object.entries(d).map(([k, val]) => html`<div><span class="muted">${k.replace(/([A-Z])/g, ' $1').toLowerCase()}</span><span class="num">${val}</span><button type="button" class="small" data-copy="${val}">Copy</button></div>`) : html`<div class="muted">Legacy request: ${'see destination'}</div>`);
     const sum = (k) => an.series.reduce((t, d) => t + d[k], 0);
     main.innerHTML = html`
       <div class="top"><h1>Admin</h1></div>
       <div class="grid cols-4">
         <div class="card stat"><div class="label">Users</div><div class="value num">${o.users}</div></div>
-        <div class="card stat"><div class="label">Pending withdrawals</div><div class="value num">${o.pendingWithdrawals}</div><div class="small muted">${fmt.usd(o.pendingWithdrawalCents)}</div></div>
+        <div class="card stat"><div class="label">Pending withdrawals</div><div class="value num">${o.pendingWithdrawals}</div><div class="small muted">${fmt.usd(o.pendingWithdrawalCents)} · ${o.pendingDeposits} deposit${o.pendingDeposits === 1 ? '' : 's'} to confirm</div></div>
         <div class="card stat"><div class="label">Total deposits</div><div class="value num">${fmt.usd(o.totalDepositsCents)}</div></div>
         <div class="card stat"><div class="label">Orders today</div><div class="value num">${o.ordersToday}</div><div class="small muted">${fmt.usd(o.investedCents)} in portfolios</div></div>
       </div>
@@ -666,11 +840,25 @@ views.admin = async (main) => {
               <div class="row"><a href="mailto:${t.email}?subject=${encodeURIComponent(`Re: ${t.reference} ${t.topic}`)}"><button class="small primary">Reply by email</button></a><button class="small" data-close-ticket="${t.id}">Mark resolved</button></div></details>`)}</div>`
           : html`<div class="empty">No open messages.</div>`
       }</div>
+      <div class="card"><div class="row"><h2>Deposits to confirm</h2>${pendingDeps.length ? html`<span class="badge pending">${pendingDeps.length} waiting</span>` : ''}</div>
+        <p class="small muted">Bank, wire and USDT deposits. Match the reference and amount against your bank or wallet statement before confirming.</p>${
+        pendingDeps.length
+          ? html`<div class="table-wrap"><table><thead><tr><th>Reference</th><th>User</th><th>Method</th><th class="right">Expected</th><th>Created</th><th>User says</th><th></th></tr></thead><tbody>${pendingDeps.map(
+              (d) => html`<tr><td class="num">${d.reference}</td><td>${d.email}</td><td>${METHOD_SHORT[d.method] || d.method}</td><td class="right num">${fmt.usd(d.amountCents)}</td><td class="small muted">${fmt.date(d.createdAt)}</td>
+                <td>${d.sentAt ? html`<span class="badge pending">Sent ${fmt.date(d.sentAt)}</span>` : html`<span class="small muted">Not sent yet</span>`}</td>
+                <td class="right"><button class="small buy" data-confirm-dep="${d.id}" data-amount="${d.amountCents / 100}">Confirm received</button> <button class="small" data-reject-dep="${d.id}">Reject</button></td></tr>`
+            )}</tbody></table></div>`
+          : html`<div class="empty">Nothing to confirm.</div>`
+      }</div>
       <div class="card"><h2>Withdrawal requests</h2>${
         withdrawals.length
-          ? html`<div class="table-wrap"><table><thead><tr><th>ID</th><th>User</th><th>Tier</th><th class="right">Amount</th><th>Destination</th><th>Requested</th><th>Status</th><th></th></tr></thead><tbody>${withdrawals.map(
-              (w) => html`<tr><td>#${w.id}</td><td>${w.email}</td><td>${w.tier ? tierBadge(w.tier) : ''}</td><td class="right num">${fmt.usd(w.amountCents)}</td><td>${w.destination}</td><td class="small muted">${fmt.date(w.createdAt)}</td><td>${badge(w.status)}</td>
-                <td class="right">${w.status === 'pending' ? html`<button class="small buy" data-approve="${w.id}">Approve</button> <button class="small" data-reject="${w.id}">Reject</button>` : html`<span class="small muted">${w.reviewNote || ''}</span>`}</td></tr>`
+          ? html`<div class="table-wrap"><table><thead><tr><th>Reference</th><th>User</th><th>Tier</th><th>Method</th><th class="right">Amount</th><th class="right">Fee</th><th class="right">Pay out</th><th>Status</th><th></th></tr></thead><tbody>${withdrawals.map(
+              (w) => html`<tr><td class="num small">${w.reference}<div class="muted">${fmt.date(w.createdAt)}</div></td><td>${w.email}</td><td>${w.tier ? tierBadge(w.tier) : ''}</td>
+                <td>${METHOD_SHORT[w.method] || w.method}${w.status === 'pending' && w.newPayoutAccount ? html` <span class="badge pending" title="Payout account added less than 48 hours before this request">New account</span>` : ''}
+                  <details class="pd"><summary class="small">${w.destination}</summary><div class="kv">${detailRows(w.payoutDetails)}</div></details></td>
+                <td class="right num">${fmt.usd(w.amountCents)}</td><td class="right num small">${w.feeCents ? fmt.usd(w.feeCents) : '—'}</td><td class="right num"><strong>${fmt.usd(w.receiveCents)}</strong></td>
+                <td>${badge(w.status)}</td>
+                <td class="right">${w.status === 'pending' ? html`<button class="small buy" data-approve="${w.id}">Approve &amp; pay</button> <button class="small" data-reject="${w.id}">Reject</button>` : html`<span class="small muted">${w.reviewNote || ''}</span>`}</td></tr>`
             )}</tbody></table></div>`
           : html`<div class="empty">No withdrawal requests.</div>`
       }</div>
@@ -684,7 +872,19 @@ views.admin = async (main) => {
       if (decision === 'reject' && note === null) return;
       try { await api('POST', `/admin/withdrawals/${id}/review`, { decision, note: note || undefined }); toast(`Withdrawal ${decision === 'approve' ? 'approved' : 'rejected'}`); load(); } catch (err) { toast(err.message, true); }
     };
-    $$('[data-approve]', main).forEach((b) => (b.onclick = () => review(b.dataset.approve, 'approve')));
+    $$('[data-approve]', main).forEach((b) => (b.onclick = () => { if (confirm('Approve and send this payout? Check the payout details first.')) review(b.dataset.approve, 'approve'); }));
+    $$('[data-copy]', main).forEach((b) => (b.onclick = async () => { try { await navigator.clipboard.writeText(b.dataset.copy); toast('Copied'); } catch { toast('Copy failed', true); } }));
+    const reviewDep = async (id, body, msg) => { try { await api('POST', `/admin/deposits/${id}/review`, body); toast(msg); load(); } catch (err) { toast(err.message, true); } };
+    $$('[data-confirm-dep]', main).forEach((b) => (b.onclick = () => {
+      const got = prompt('Amount actually received (USD):', b.dataset.amount);
+      if (got === null) return;
+      reviewDep(b.dataset.confirmDep, { decision: 'confirm', receivedAmount: got }, 'Deposit confirmed and credited');
+    }));
+    $$('[data-reject-dep]', main).forEach((b) => (b.onclick = () => {
+      const note = prompt('Reason (shown to the user):', 'Payment not received');
+      if (note === null) return;
+      reviewDep(b.dataset.rejectDep, { decision: 'reject', note: note || undefined }, 'Deposit rejected');
+    }));
     $$('[data-reject]', main).forEach((b) => (b.onclick = () => review(b.dataset.reject, 'reject')));
     $$('[data-user]', main).forEach((b) => (b.onclick = async () => {
       try { await api('PATCH', `/admin/users/${b.dataset.user}`, { status: b.dataset.to }); load(); } catch (err) { toast(err.message, true); }

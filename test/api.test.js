@@ -84,14 +84,17 @@ test('register, deposit, trade, withdraw end to end', async () => {
   assert.deepEqual((await api('GET', '/wallet')).body.balances, before);
 
   // Withdrawal holds funds
-  r = await api('POST', '/wallet/withdrawals', { amount: 500, destination: 'Demo Bank ****1234', idempotencyKey: 'wd-1' });
+  r = await api('POST', '/wallet/payout-methods', { type: 'bank_ng', details: { bankName: 'Zenith Bank', accountNumber: '0123456789', accountName: 'Test User' } });
+  assert.equal(r.status, 201);
+  const payoutMethodId = r.body.payoutMethod.id;
+  r = await api('POST', '/wallet/withdrawals', { amount: 500, payoutMethodId, idempotencyKey: 'wd-1' });
   assert.equal(r.status, 201);
   const wid = r.body.withdrawal.id;
   r = await api('GET', '/wallet');
   assert.equal(r.body.balances.heldCents, 50_000);
 
   // Too large withdrawal fails
-  r = await api('POST', '/wallet/withdrawals', { amount: 999999, destination: 'Demo Bank ****1234' });
+  r = await api('POST', '/wallet/withdrawals', { amount: 999999, payoutMethodId });
   assert.equal(r.status, 400);
 
   // Non-admin cannot review
