@@ -71,6 +71,23 @@ function buildConfig(overrides = {}) {
     // Allow email/password sign-up directly on the trading app. Defaults to off once Supabase is configured.
     localSignup: env.LOCAL_SIGNUP ? env.LOCAL_SIGNUP === 'true' : !env.SUPABASE_URL,
 
+    // Crypto-wallet funding (USDC on an EVM chain). Off unless CRYPTO_DEPOSIT_ADDRESS is set.
+    // Defaults are Base Sepolia, Base's free test network, with Circle's test USDC (no real value).
+    crypto: {
+      depositAddress: (env.CRYPTO_DEPOSIT_ADDRESS || '').trim(),
+      chainId: Number(env.CRYPTO_CHAIN_ID || 84532),
+      chainName: env.CRYPTO_CHAIN_NAME || 'Base Sepolia',
+      testnet: (env.CRYPTO_TESTNET || 'true') !== 'false',
+      rpcUrl: env.CRYPTO_RPC_URL || 'https://sepolia.base.org',
+      explorerUrl: (env.CRYPTO_EXPLORER_URL || 'https://sepolia.basescan.org').replace(/\/$/, ''),
+      tokenSymbol: env.CRYPTO_TOKEN_SYMBOL || 'USDC',
+      tokenAddress: (env.CRYPTO_TOKEN_ADDRESS || '0x036CbD53842c5426634e7929541eC2318f3dCF7e').trim(),
+      tokenDecimals: Number(env.CRYPTO_TOKEN_DECIMALS || 6),
+      confirmations: Number(env.CRYPTO_CONFIRMATIONS || 3),
+      pollMs: Number(env.CRYPTO_POLL_MS || 20000),
+      scanStartBlock: env.CRYPTO_SCAN_START_BLOCK ? Number(env.CRYPTO_SCAN_START_BLOCK) : null,
+    },
+
     // Where users send manual deposits. Leave unset while simulated: the app then shows clearly-marked demo details.
     payIn: {
       bankName: env.PAYIN_BANK_NAME || '',

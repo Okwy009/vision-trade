@@ -16,7 +16,7 @@ const TRACKED_PAGES = new Set([
 ]);
 const SUPPORT_TOPICS = ['Account and login', 'Deposits and withdrawals', 'Trading', 'Investment plans', 'Something else'];
 
-function apiRouter({ db, config, market, trading, wallet, autoInvest, invest, payments }) {
+function apiRouter({ db, config, market, trading, wallet, autoInvest, invest, payments, crypto }) {
   const r = express.Router();
   const { requireAuth, requireAdmin } = authMiddleware({ db, config });
   const authLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 30 });
@@ -118,11 +118,11 @@ function apiRouter({ db, config, market, trading, wallet, autoInvest, invest, pa
 
   // ---------- Wallet ----------
   r.get('/wallet', requireAuth, route(async (req, res) => {
-    const [balances, deposits, withdrawals, transactions, payoutMethods] = await Promise.all([
+    const [balances, deposits, withdrawals, transactions, payoutMethods, cryptoWallets, cryptoTransfers] = await Promise.all([
       ledger.balances(db, req.user.id), wallet.listDeposits(req.user.id), wallet.listWithdrawals(req.user.id), wallet.transactions(req.user.id),
-      wallet.listPayoutMethods(req.user.id),
+      wallet.listPayoutMethods(req.user.id), crypto.enabled ? crypto.listWallets(req.user.id) : [], crypto.enabled ? crypto.listTransfers(req.user.id) : [],
     ]);
-    res.json({ balances, deposits, withdrawals, transactions, payoutMethods, limits: config.limits, paymentsProvider: payments.name, ...wallet.catalog() });
+    res.json({ balances, deposits, withdrawals, transactions, payoutMethods, cryptoWallets, cryptoTransfers, limits: config.limits, paymentsProvider: payments.name, ...wallet.catalog() });
   }));
 
   r.post('/wallet/deposits', requireAuth, writeLimiter, route(async (req, res) => {
@@ -135,6 +135,23 @@ function apiRouter({ db, config, market, trading, wallet, autoInvest, invest, pa
 
   r.delete('/wallet/deposits/:id', requireAuth, writeLimiter, route(async (req, res) => {
     res.json({ deposit: await wallet.cancelDeposit(req.user, v.id(req.params.id)) });
+  }));
+
+  // ---- Crypto wallet funding ----
+  r.get('/wallet/crypto/link-message', requireAuth, route(async (req, res) => {
+    res.json(crypto.linkMessage(req.user, String(req.query.address || '')));
+  }));
+
+  r.post('/wallet/crypto/wallets', requireAuth, writeLimiter, route(async (req, res) => {
+    res.status(201).json({ wallets: await crypto.linkWallet(req.user, req.body) });
+  }));
+
+  r.delete('/wallet/crypto/wallets/:id', requireAuth, writeLimiter, route(async (req, res) => {
+    res.json({ wallets: await crypto.unlinkWallet(req.user, v.id(req.params.id)) });
+  }));
+
+  r.post('/wallet/crypto/deposits', requireAuth, writeLimiter, route(async (req, res) => {
+    res.json(await crypto.reportDeposit(req.user, req.body));
   }));
 
   r.post('/wallet/payout-methods', requireAuth, writeLimiter, route(async (req, res) => {
@@ -280,6 +297,14 @@ function apiRouter({ db, config, market, trading, wallet, autoInvest, invest, pa
 
   r.post('/admin/withdrawals/:id/review', requireAdmin, route(async (req, res) => {
     res.json({ withdrawal: await wallet.reviewWithdrawal(req.user, v.id(req.params.id), req.body) });
+  }));
+
+  r.get('/admin/onchain', requireAdmin, route(async (req, res) => {
+    res.json({ enabled: crypto.enabled, config: crypto.publicConfig(), transfers: crypto.enabled ? await crypto.listForAdmin(req.query.status) : [] });
+  }));
+
+  r.post('/admin/onchain/:id/resolve', requireAdmin, route(async (req, res) => {
+    res.json({ transfer: await crypto.resolveUnmatched(req.user, v.id(req.params.id), req.body) });
   }));
 
   r.get('/admin/deposits', requireAdmin, route(async (req, res) => {

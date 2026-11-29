@@ -55,14 +55,19 @@ const serializePayoutMethod = (p) =>
   p && { id: Number(p.id), type: p.type, label: p.label, createdAt: p.created_at };
 
 class WalletService {
-  constructor({ db, payments, config }) {
+  constructor({ db, payments, config, crypto = null }) {
     this.db = db;
     this.payments = payments;
     this.config = config;
+    this.crypto = crypto;
   }
 
   catalog() {
-    return { methods: pm.publicCatalog(), banks: pm.NG_BANKS, dailyWithdrawalCents: this.config.limits.dailyWithdrawalCents };
+    const cryptoWallet = !!(this.crypto && this.crypto.enabled);
+    return {
+      methods: pm.publicCatalog({ cryptoWallet }), banks: pm.NG_BANKS, dailyWithdrawalCents: this.config.limits.dailyWithdrawalCents,
+      crypto: cryptoWallet ? this.crypto.publicConfig() : null,
+    };
   }
 
   // ---------- Deposits ----------
@@ -70,6 +75,7 @@ class WalletService {
   async deposit(user, { amount, method = 'card', network }) {
     const m = pm.getMethod(method);
     if (!m.deposit.enabled) throw new HttpError(400, `${m.name} deposits are not available`);
+    if (m.deposit.mode === 'onchain') throw new HttpError(400, 'Send crypto from your connected wallet instead');
     const amountCents = toCents(v.positiveNumber(amount, 'Amount'));
     const min = Math.max(m.deposit.minCents, this.config.limits.minDepositCents);
     const max = Math.min(m.deposit.maxCents, this.config.limits.maxDepositCents);
@@ -217,6 +223,7 @@ class WalletService {
       await this.db.lockUser(user.id);
       const p = await this.db.get('SELECT * FROM payout_methods WHERE id = ? AND deleted_at IS NULL', [id]);
       if (!p || Number(p.user_id) !== user.id) throw new HttpError(404, 'Payout account not found');
+      if (p.type === 'crypto_wallet') throw new HttpError(400, 'Unlink the wallet on the Deposit tab to remove it');
       await this.db.run('UPDATE payout_methods SET deleted_at = ? WHERE id = ?', [nowIso(), id]);
       await this.db.audit({ actorId: user.id, action: 'payout_method.remove', targetType: 'payout_method', targetId: id });
       return { ok: true };
@@ -281,11 +288,18 @@ class WalletService {
     });
   }
 
-  async reviewWithdrawal(admin, id, { decision, note }) {
+  async reviewWithdrawal(admin, id, { decision, note, txHash }) {
     v.oneOf(decision, 'decision', ['approve', 'reject']);
     const reviewNote = note ? v.string(note, 'note', { max: 300 }) : null;
-    const found = await this.db.get('SELECT user_id FROM withdrawals WHERE id = ?', [id]);
+    const found = await this.db.get('SELECT * FROM withdrawals WHERE id = ?', [id]);
     if (!found) throw new HttpError(404, 'Withdrawal not found');
+    // Crypto payouts: check the chain first (outside the database transaction, it is a network call).
+    let chainRef = null;
+    if (decision === 'approve' && found.method === 'crypto_wallet' && found.status === 'pending') {
+      if (!this.crypto) throw new HttpError(400, 'Crypto payouts are not switched on');
+      const p = await this.db.get('SELECT * FROM payout_methods WHERE id = ?', [found.payout_method_id]);
+      chainRef = await this.crypto.verifyPayout({ txHash, address: parseJson(p && p.details, {}).address, cents: found.amount_cents - Number(found.fee_cents || 0) });
+    }
     return this.db.tx(async () => {
       await this.db.lockUser(found.user_id);
       const w = await this.db.get('SELECT * FROM withdrawals WHERE id = ?', [id]);
@@ -298,15 +312,24 @@ class WalletService {
       } else {
         const p = w.payout_method_id ? await this.db.get('SELECT * FROM payout_methods WHERE id = ?', [w.payout_method_id]) : null;
         const fee = Number(w.fee_cents || 0);
-        const payout = await this.payments.createPayout({
-          withdrawalId: id, amountCents: w.amount_cents - fee, method: w.method, destination: w.destination, details: p ? parseJson(p.details, {}) : null,
-        });
+        let payout, provider = this.payments.name;
+        if (w.method === 'crypto_wallet') {
+          // Paid by the admin from the company wallet; we check the chain before marking it paid.
+          const dup = await this.db.get("SELECT id FROM withdrawals WHERE provider = 'onchain' AND provider_ref = ?", [chainRef]);
+          if (dup) throw new HttpError(400, `That transaction was already used for withdrawal #${dup.id}`);
+          payout = { status: 'completed', reference: chainRef };
+          provider = 'onchain';
+        } else {
+          payout = await this.payments.createPayout({
+            withdrawalId: id, amountCents: w.amount_cents - fee, method: w.method, destination: w.destination, details: p ? parseJson(p.details, {}) : null,
+          });
+        }
         if (payout.status !== 'completed') throw new HttpError(502, 'Payout failed at the payment provider');
         const memo = fee ? `Withdrawal to ${w.destination} (incl. $${(fee / 100).toFixed(2)} fee)` : `Withdrawal to ${w.destination}`;
         await ledger.consumeHeld(this.db, w.user_id, w.amount_cents, 'withdrawal', { ...ref, memo });
         await this.db.run(
           "UPDATE withdrawals SET status = 'completed', provider = ?, provider_ref = ?, reviewed_by = ?, review_note = ?, reviewed_at = ? WHERE id = ?",
-          [this.payments.name, payout.reference, admin.id, reviewNote, nowIso(), id]
+          [provider, payout.reference, admin.id, reviewNote, nowIso(), id]
         );
       }
       await this.db.audit({ actorId: admin.id, action: `withdrawal.${decision}`, targetType: 'withdrawal', targetId: id, detail: { note: reviewNote } });

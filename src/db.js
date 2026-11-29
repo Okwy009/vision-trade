@@ -121,6 +121,44 @@ CREATE TABLE IF NOT EXISTS payout_methods (
 );
 CREATE INDEX IF NOT EXISTS ix_payout_methods_user ON payout_methods(user_id);
 
+-- Crypto wallets a user has proved they own (signed message). One wallet can belong to only one account.
+CREATE TABLE IF NOT EXISTS crypto_wallets (
+  id          ${ID},
+  user_id     ${INT} NOT NULL REFERENCES users(id),
+  address     TEXT NOT NULL,
+  chain_id    ${INT} NOT NULL,
+  created_at  TEXT NOT NULL DEFAULT (${NOW}),
+  unlinked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_crypto_wallets_user ON crypto_wallets(user_id);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_crypto_wallets_active ON crypto_wallets(address) WHERE unlinked_at IS NULL;
+
+-- Every token transfer into the company deposit address we have seen on-chain.
+CREATE TABLE IF NOT EXISTS onchain_transfers (
+  id           ${ID},
+  chain_id     ${INT} NOT NULL,
+  tx_hash      TEXT NOT NULL,
+  log_index    ${INT} NOT NULL,
+  token        TEXT NOT NULL,
+  from_address TEXT NOT NULL,
+  to_address   TEXT NOT NULL,
+  amount_units TEXT NOT NULL,
+  block_number ${INT} NOT NULL,
+  user_id      ${INT} REFERENCES users(id),
+  deposit_id   ${INT},
+  status       TEXT NOT NULL CHECK (status IN ('pending','credited','unmatched','ignored')),
+  note         TEXT,
+  created_at   TEXT NOT NULL DEFAULT (${NOW}),
+  credited_at  TEXT,
+  UNIQUE (chain_id, tx_hash, log_index)
+);
+CREATE INDEX IF NOT EXISTS ix_onchain_transfers_status ON onchain_transfers(status);
+
+CREATE TABLE IF NOT EXISTS app_state (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS invest_plans (
   id            ${ID},
   user_id       ${INT} NOT NULL REFERENCES users(id),
@@ -212,7 +250,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS ix_withdrawals_reference ON withdrawals(refere
 CREATE INDEX IF NOT EXISTS ix_deposits_status ON deposits(status);
 `;
 
-const TABLES = ['users', 'ledger_entries', 'positions', 'orders', 'deposits', 'withdrawals', 'payout_methods', 'invest_plans', 'investments', 'investment_holdings', 'support_tickets', 'page_views', 'audit_log'];
+const TABLES = ['users', 'ledger_entries', 'positions', 'orders', 'deposits', 'withdrawals', 'payout_methods', 'crypto_wallets', 'onchain_transfers', 'app_state', 'invest_plans', 'investments', 'investment_holdings', 'support_tickets', 'page_views', 'audit_log'];
 
 const nowIso = (offsetMs = 0) => new Date(Date.now() + offsetMs).toISOString();
 

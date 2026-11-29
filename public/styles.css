@@ -383,3 +383,5 @@ details.pd summary { cursor: pointer; color: var(--muted); }
 details.pd .kv > div > span:first-child { width: 110px; }
 details.pd .kv > div > span.num { white-space: normal; min-width: 200px; max-width: 280px; }
 @media (max-width: 980px) { .pm-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.notice { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, var(--panel)); font-size: 14px; line-height: 1.55; }
+.notice a { color: var(--accent); }

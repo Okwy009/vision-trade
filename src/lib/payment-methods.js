@@ -29,6 +29,14 @@ const METHODS = {
     deposit: { enabled: true, mode: 'instant', minCents: 1_000, maxCents: 10_000_000, feeBps: 150, feeFixedCents: 0, eta: 'Instant' },
     withdraw: { enabled: false, note: 'Cards are deposit-only. Withdraw to a bank account, USDT wallet or by wire.' },
   },
+  crypto_wallet: {
+    id: 'crypto_wallet',
+    name: 'Crypto wallet',
+    short: 'Wallet',
+    blurb: 'Connect MetaMask or Trust Wallet and send USDC straight from it. 1 USDC = $1.',
+    deposit: { enabled: true, mode: 'onchain', minCents: 100, maxCents: 10_000_000, feeBps: 0, feeFixedCents: 0, eta: 'About a minute, once the network confirms' },
+    withdraw: { enabled: true, minCents: 1_000, feeBps: 0, feeFixedCents: 100, eta: 'Within a few hours of approval' },
+  },
   crypto_usdt: {
     id: 'crypto_usdt',
     name: 'USDT (crypto)',
@@ -123,6 +131,7 @@ function validatePayoutDetails(type, input = {}) {
     return { beneficiaryName, bankName, swift, accountNumber, country };
   }
   if (type === 'card') throw new HttpError(400, METHODS.card.withdraw.note);
+  if (type === 'crypto_wallet') throw new HttpError(400, 'Connect your wallet on the Deposit tab; linked wallets are added here automatically');
   throw new HttpError(400, 'Unknown payout type');
 }
 
@@ -132,6 +141,7 @@ function payoutLabel(type, d) {
   if (type === 'bank_ng') return `${d.bankName} •••• ${tail(d.accountNumber)}`;
   if (type === 'crypto_usdt') return `USDT ${d.network} ${d.address.slice(0, 6)}…${tail(d.address)}`;
   if (type === 'wire_usd') return `${d.bankName} (${d.swift}) •••• ${tail(d.accountNumber)}`;
+  if (type === 'crypto_wallet') return `Wallet ${d.address.slice(0, 6)}…${tail(d.address)}`;
   return type;
 }
 
@@ -170,8 +180,8 @@ function depositInstructions(method, { reference, network, userId, config }) {
   return [];
 }
 
-function publicCatalog() {
-  return METHOD_IDS.map((id) => {
+function publicCatalog({ cryptoWallet = false } = {}) {
+  return METHOD_IDS.filter((id) => id !== 'crypto_wallet' || cryptoWallet).map((id) => {
     const m = METHODS[id];
     return {
       id, name: m.name, short: m.short, blurb: m.blurb, networks: m.networks || null,

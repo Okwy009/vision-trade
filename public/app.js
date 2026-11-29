@@ -541,6 +541,7 @@ const METHOD_ICONS = {
   bank_ng: '<path d="M3 10h18M5 10v8m4-8v8m6-8v8m4-8v8M3 20h18M12 3l9 5H3z"/>',
   card: '<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M2 10h20M6 15h4"/>',
   crypto_usdt: '<circle cx="12" cy="12" r="9"/><path d="M8 8h8M12 8v9M8.5 11.5c2 .8 5 .8 7 0"/>',
+  crypto_wallet: '<rect x="3" y="6" width="18" height="13" rx="2"/><path d="M3 10h18M16 14.5h2"/><path d="M6 6l9-3 1 3"/>',
   wire_usd: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.5 3.5 5.5 3.5 9s-1 6.5-3.5 9c-2.5-2.5-3.5-5.5-3.5-9s1-6.5 3.5-9z"/>',
 };
 const methodIcon = (id) => raw(`<svg class="pm-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${METHOD_ICONS[id] || ''}</svg>`);
@@ -589,6 +590,89 @@ function payoutFields(type, banks) {
     <div class="field"><label>Account number or IBAN</label><input name="accountNumber" required maxlength="40"></div>`;
 }
 
+
+// ---------- Browser crypto wallet (MetaMask, Trust Wallet in-app browser, Coinbase Wallet) ----------
+const ethWallet = () => window.ethereum || null;
+const shortAddr = (a) => `${a.slice(0, 6)}…${a.slice(-4)}`;
+const utf8ToHex = (str) => '0x' + Array.from(new TextEncoder().encode(str), (b) => b.toString(16).padStart(2, '0')).join('');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+function walletError(err) {
+  if (err && err.code === 4001) return new Error('You cancelled the request in your wallet');
+  if (err && err.code === -32002) return new Error('Your wallet already has a request open. Check the wallet window.');
+  return new Error((err && (err.shortMessage || err.message)) || 'Wallet request failed');
+}
+async function walletRequest(method, params) {
+  const w = ethWallet();
+  if (!w) throw new Error('No crypto wallet found in this browser. Install MetaMask, or open this page in Trust Wallet or MetaMask on your phone.');
+  try { return await w.request({ method, params }); } catch (err) { throw walletError(err); }
+}
+async function ensureChain(cfg) {
+  const current = String(await walletRequest('eth_chainId')).toLowerCase();
+  if (current === cfg.chainIdHex) return;
+  try {
+    await ethWallet().request({ method: 'wallet_switchEthereumChain', params: [{ chainId: cfg.chainIdHex }] });
+  } catch (err) {
+    if (err && (err.code === 4902 || err.code === -32603)) {
+      await walletRequest('wallet_addEthereumChain', [{ chainId: cfg.chainIdHex, chainName: cfg.chainName, nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 }, rpcUrls: [cfg.rpcUrl], blockExplorerUrls: [cfg.explorerUrl] }]);
+    } else throw walletError(err);
+  }
+}
+function erc20TransferData(to, units) {
+  return '0xa9059cbb' + to.slice(2).toLowerCase().padStart(64, '0') + units.toString(16).padStart(64, '0');
+}
+function unitsFromDollars(amount, decimals) {
+  const cents = BigInt(Math.round(Number(amount) * 100));
+  return decimals >= 2 ? cents * 10n ** BigInt(decimals - 2) : cents / 10n ** BigInt(2 - decimals);
+}
+const transferStatus = (t, need) => ({ pending: ['pending', 'Confirming'], credited: ['completed', 'Credited'], unmatched: ['pending', 'Needs review'], ignored: ['cancelled', 'Not credited'] })[t.status] || [t.status, t.status];
+
+function cryptoPanel(w, cfg) {
+  const linked = w.cryptoWallets;
+  const t = cfg.token.symbol;
+  const recent = w.cryptoTransfers.slice(0, 8);
+  return html`
+    ${cfg.testnet ? html`<div class="card notice"><strong>Test network: ${cfg.chainName}.</strong> Use free test ${t}, which has no real value. Get it from
+      <a href="https://faucet.circle.com" target="_blank" rel="noopener noreferrer">faucet.circle.com</a> (pick ${cfg.chainName}). Your wallet also needs a little free test ETH to pay network fees, from the faucets listed at
+      <a href="https://docs.base.org/chain/network-faucets" target="_blank" rel="noopener noreferrer">docs.base.org</a>.</div>` : ''}
+    <div class="grid cols-2">
+      <div class="card">
+        <h2>Your wallet</h2>
+        ${linked.length
+          ? html`<div class="stack-tight">${linked.map((x) => html`<div class="pm-row">${methodIcon('crypto_wallet')}<span><span class="num">${shortAddr(x.address)}</span><span class="small muted block">Linked ${fmt.date(x.createdAt)} · ${cfg.chainName}</span></span><span class="spacer"></span><button class="small" data-unlink="${x.id}">Unlink</button></div>`)}</div>
+             <button class="link small" data-connect>+ Link another wallet</button>`
+          : html`<p class="muted">Link your wallet once. You'll sign a short message to prove it's yours. Signing is free and moves no money.</p>
+             <button class="primary" data-connect>Connect wallet</button>
+             ${ethWallet() ? '' : html`<p class="small warn-text">No wallet found in this browser. On a computer, install MetaMask. On a phone, open this page inside the Trust Wallet or MetaMask app's browser.</p>`}`}
+      </div>
+      ${linked.length ? html`<form class="card" id="cryptoForm">
+        <h2>Deposit ${t}</h2>
+        <div class="field"><label>Amount (${t})</label><input name="amount" type="number" min="1" step="0.01" required placeholder="e.g. 20"></div>
+        <div class="row wrap small field">${[10, 20, 50, 100].map((a) => html`<button type="button" class="small" data-cdep="${a}">${a} ${t}</button>`)}</div>
+        <div class="summary field">
+          <div><span class="muted">You send</span><span class="num" id="cSend">0 ${t}</span></div>
+          <div><span class="muted">Credited to your account</span><strong class="num" id="cCredit">$0.00</strong></div>
+          <div><span class="muted">Vision Trade fee</span><span>None</span></div>
+          <div><span class="muted">Network fee</span><span>A few cents in ETH, paid by your wallet</span></div>
+          <div><span class="muted">Credited after</span><span>${cfg.confirmations} network confirmations (about a minute)</span></div>
+        </div>
+        <div class="field"><button class="primary" type="submit">Deposit from my wallet</button></div>
+        <details class="small"><summary>Or send it yourself</summary>
+          <p class="muted">From your <strong>linked wallet only</strong>, send ${t} on <strong>${cfg.chainName}</strong> to this address. We'll find it automatically.</p>
+          <div class="kv"><div><span class="muted">Deposit address</span><span class="num">${cfg.depositAddress}</span><button type="button" class="small" data-copy="${cfg.depositAddress}">Copy</button></div>
+          <div><span class="muted">Token</span><span class="num">${t} · ${shortAddr(cfg.token.address)}</span></div></div>
+          <p class="warn-text">Send only ${t} on ${cfg.chainName}. Other coins or networks will be lost.</p>
+        </details>
+      </form>` : html`<div class="card"><h2>How it works</h2><div class="small muted stack">
+          <div>1. Connect and link your wallet (one-off).</div>
+          <div>2. Choose an amount. Your wallet asks you to approve sending ${t} to Vision Trade.</div>
+          <div>3. After ${cfg.confirmations} network confirmations, your balance goes up by the same amount in dollars (1 ${t} = $1).</div>
+          <div>Withdrawals go back to your linked wallet only.</div></div></div>`}
+    </div>
+    ${recent.length ? html`<div class="card"><h2>Recent wallet deposits</h2><div class="table-wrap"><table><thead><tr><th>Time</th><th>From</th><th class="right">Amount</th><th>Status</th><th></th></tr></thead><tbody>${recent.map((x) => html`
+      <tr><td class="small muted">${fmt.date(x.createdAt)}</td><td class="num small">${shortAddr(x.from)}</td><td class="right num">${fmt.usd(x.amountCents)}</td><td>${statusBadge(transferStatus(x))}</td>
+      <td class="right"><a class="small" href="${x.explorer}" target="_blank" rel="noopener noreferrer">View on explorer</a></td></tr>`)}</tbody></table></div></div>` : ''}`;
+}
+
 views.wallet = async (main) => {
   const load = async () => {
     const w = await api('GET', '/wallet');
@@ -611,7 +695,7 @@ views.wallet = async (main) => {
           <button type="button" class="pm-card ${m.id === sel.id ? 'on' : ''}" data-method="${m.id}">${methodIcon(m.id)}<span class="pm-name">${m.name}</span>
             <span class="small muted">${m.deposit.eta}</span><span class="small">Fee: ${feeText(m.deposit, 'deposit')}</span></button>`)}</div>
       </div>
-      <form class="card" id="depForm">
+      ${sel.id === 'crypto_wallet' ? cryptoPanel(w, w.crypto) : html`<form class="card" id="depForm">
         <h2>Deposit by ${sel.short.toLowerCase()}</h2>
         <p class="small muted">${sel.blurb}${sel.deposit.note ? ' ' + sel.deposit.note : ''}</p>
         <div class="grid cols-2">
@@ -624,7 +708,7 @@ views.wallet = async (main) => {
         </div>
         <div class="field"><button class="primary" type="submit">${sel.deposit.mode === 'instant' ? 'Pay with card' : 'Get payment details'}</button></div>
         ${sel.id === 'card' ? html`<p class="small muted">Demo mode: no card details are taken. With a live provider you would complete payment on its secure page.</p>` : ''}
-      </form>`;
+      </form>`}`;
 
     const withdrawTab = w.payoutMethods.length
       ? html`<div class="grid cols-2">
@@ -702,7 +786,51 @@ views.wallet = async (main) => {
     act('[data-cw]', async (b) => { await api('DELETE', `/wallet/withdrawals/${b.dataset.cw}`); toast('Withdrawal cancelled — funds are available again'); load(); });
     act('[data-del-pm]', async (b) => { if (!confirm('Remove this payout account?')) { b.disabled = false; return; } await api('DELETE', `/wallet/payout-methods/${b.dataset.delPm}`); toast('Payout account removed'); load(); });
 
-    if (tab === 'deposit') {
+    if (tab === 'deposit' && sel.id === 'crypto_wallet') {
+      $$('[data-method]', main).forEach((b) => (b.onclick = () => { walletUi.method = b.dataset.method; load(); }));
+      const cfg = w.crypto;
+      act('[data-connect]', async () => {
+        const [address] = await walletRequest('eth_requestAccounts');
+        const link = await api('GET', `/wallet/crypto/link-message?address=${encodeURIComponent(address)}`);
+        const signature = await walletRequest('personal_sign', [utf8ToHex(link.message), address]);
+        await api('POST', '/wallet/crypto/wallets', { token: link.token, signature });
+        toast(`Wallet ${shortAddr(address)} linked`);
+        load();
+      });
+      act('[data-unlink]', async (b) => {
+        if (!confirm('Unlink this wallet? You will not be able to deposit from it or withdraw to it until you link it again.')) { b.disabled = false; return; }
+        await api('DELETE', `/wallet/crypto/wallets/${b.dataset.unlink}`); toast('Wallet unlinked'); load();
+      });
+      const form = $('#cryptoForm', main);
+      if (form) {
+        const upd = () => { const a = Number(form.amount.value || 0); $('#cSend', main).textContent = `${a || 0} ${cfg.token.symbol}`; $('#cCredit', main).textContent = fmt.usd(Math.round(a * 100)); };
+        form.amount.oninput = upd;
+        $$('[data-cdep]', main).forEach((b) => (b.onclick = () => { form.amount.value = b.dataset.cdep; upd(); }));
+        onSubmit(form, async (d) => {
+          const [from] = await walletRequest('eth_requestAccounts');
+          if (!w.cryptoWallets.some((x) => x.address.toLowerCase() === from.toLowerCase()))
+            throw new Error(`Your wallet is on account ${shortAddr(from)}, which isn't linked. Switch to ${shortAddr(w.cryptoWallets[0].address)} in your wallet, or link this one first.`);
+          await ensureChain(cfg);
+          const units = unitsFromDollars(d.amount, cfg.token.decimals);
+          if (units <= 0n) throw new Error('Enter an amount');
+          const txHash = await walletRequest('eth_sendTransaction', [{ from, to: cfg.token.address, value: '0x0', data: erc20TransferData(cfg.depositAddress, units) }]);
+          toast('Sent. Waiting for the network to confirm…');
+          for (let i = 0; i < 40; i++) {
+            const r = await api('POST', '/wallet/crypto/deposits', { txHash }).catch((err) => ({ status: 'error', err }));
+            if (r.status === 'error') { toast(r.err.message, true); break; }
+            if (r.status !== 'waiting') {
+              const t = r.transfers.find((x) => x.txHash === txHash.toLowerCase());
+              if (t && t.status === 'credited') { toast(`${fmt.usd(t.amountCents)} added to your account`); break; }
+            }
+            await sleep(3000);
+          }
+          load();
+        });
+      }
+      if (w.cryptoTransfers.some((x) => x.status === 'pending')) setTimeout(() => { if (walletUi.tab === 'deposit' && location.hash.startsWith('#/wallet')) load(); }, 6000);
+    }
+
+    if (tab === 'deposit' && sel.id !== 'crypto_wallet') {
       $$('[data-method]', main).forEach((b) => (b.onclick = () => { walletUi.method = b.dataset.method; load(); }));
       const form = $('#depForm', main);
       const summary = () => {
@@ -816,7 +944,9 @@ views.admin = async (main) => {
       api('GET', '/admin/overview'), api('GET', '/admin/withdrawals'), api('GET', '/admin/users'), api('GET', '/admin/analytics?days=30'), api('GET', '/admin/support'),
       api('GET', '/admin/deposits?status=pending'),
     ]);
-    const METHOD_SHORT = { bank_ng: 'Bank (NG)', card: 'Card', crypto_usdt: 'USDT', wire_usd: 'Wire' };
+    const onchain = await api('GET', '/admin/onchain').catch(() => ({ enabled: false, transfers: [] }));
+    const needsReview = onchain.transfers.filter((t) => t.status === 'unmatched');
+    const METHOD_SHORT = { bank_ng: 'Bank (NG)', card: 'Card', crypto_usdt: 'USDT', wire_usd: 'Wire', crypto_wallet: 'Wallet' };
     const detailRows = (d) => (d ? Object.entries(d).map(([k, val]) => html`<div><span class="muted">${k.replace(/([A-Z])/g, ' $1').toLowerCase()}</span><span class="num">${val}</span><button type="button" class="small" data-copy="${val}">Copy</button></div>`) : html`<div class="muted">Legacy request: ${'see destination'}</div>`);
     const sum = (k) => an.series.reduce((t, d) => t + d[k], 0);
     main.innerHTML = html`
@@ -840,6 +970,15 @@ views.admin = async (main) => {
               <div class="row"><a href="mailto:${t.email}?subject=${encodeURIComponent(`Re: ${t.reference} ${t.topic}`)}"><button class="small primary">Reply by email</button></a><button class="small" data-close-ticket="${t.id}">Mark resolved</button></div></details>`)}</div>`
           : html`<div class="empty">No open messages.</div>`
       }</div>
+      ${onchain.enabled ? html`<div class="card"><div class="row"><h2>Wallet deposits (${onchain.config.token.symbol} on ${onchain.config.chainName})</h2>${needsReview.length ? html`<span class="badge pending">${needsReview.length} to review</span>` : ''}</div>
+        <p class="small muted">Deposits from linked wallets are credited automatically after ${onchain.config.confirmations} confirmations. "Needs review" means the sender's wallet isn't linked to anyone: assign it to the right user, or ignore it. Company deposit address: <span class="num">${onchain.config.depositAddress}</span></p>${
+        onchain.transfers.length
+          ? html`<div class="table-wrap"><table><thead><tr><th>Time</th><th>From wallet</th><th>User</th><th class="right">Amount</th><th>Status</th><th></th></tr></thead><tbody>${onchain.transfers.slice(0, 30).map((t) => html`
+              <tr><td class="small muted">${fmt.date(t.createdAt)}</td><td class="num small">${shortAddr(t.from)}</td><td>${t.email || html`<span class="muted">Unknown</span>`}</td><td class="right num">${fmt.usd(t.amountCents)}</td>
+                <td>${statusBadge(transferStatus(t))}</td>
+                <td class="right"><a class="small" href="${t.explorer}" target="_blank" rel="noopener noreferrer">Explorer</a> ${t.status === 'unmatched' ? html`<button class="small buy" data-assign="${t.id}">Assign to user</button> <button class="small" data-ignore="${t.id}">Ignore</button>` : ''}</td></tr>`)}</tbody></table></div>`
+          : html`<div class="empty">No wallet deposits yet.</div>`
+      }</div>` : ''}
       <div class="card"><div class="row"><h2>Deposits to confirm</h2>${pendingDeps.length ? html`<span class="badge pending">${pendingDeps.length} waiting</span>` : ''}</div>
         <p class="small muted">Bank, wire and USDT deposits. Match the reference and amount against your bank or wallet statement before confirming.</p>${
         pendingDeps.length
@@ -872,7 +1011,27 @@ views.admin = async (main) => {
       if (decision === 'reject' && note === null) return;
       try { await api('POST', `/admin/withdrawals/${id}/review`, { decision, note: note || undefined }); toast(`Withdrawal ${decision === 'approve' ? 'approved' : 'rejected'}`); load(); } catch (err) { toast(err.message, true); }
     };
-    $$('[data-approve]', main).forEach((b) => (b.onclick = () => { if (confirm('Approve and send this payout? Check the payout details first.')) review(b.dataset.approve, 'approve'); }));
+    $$('[data-approve]', main).forEach((b) => (b.onclick = async () => {
+      const w = withdrawals.find((x) => String(x.id) === b.dataset.approve);
+      if (w && w.method === 'crypto_wallet') {
+        const to = w.payoutDetails && w.payoutDetails.address;
+        const txHash = prompt(`Send ${(w.receiveCents / 100).toFixed(2)} ${onchain.config ? onchain.config.token.symbol : 'USDC'} from the company wallet to:\n${to}\n\nThen paste the transaction hash (0x…) here. We'll check it on the network before marking this paid.`);
+        if (!txHash) return;
+        try { await api('POST', `/admin/withdrawals/${w.id}/review`, { decision: 'approve', txHash: txHash.trim() }); toast('Payment verified on-chain; withdrawal completed'); load(); } catch (err) { toast(err.message, true); }
+        return;
+      }
+      if (confirm('Approve and send this payout? Check the payout details first.')) review(b.dataset.approve, 'approve');
+    }));
+    $$('[data-assign]', main).forEach((b) => (b.onclick = async () => {
+      const email = prompt('Credit this deposit to which user? Enter their email:');
+      if (!email) return;
+      try { await api('POST', `/admin/onchain/${b.dataset.assign}/resolve`, { email }); toast('Assigned; it will be credited after confirmations'); load(); } catch (err) { toast(err.message, true); }
+    }));
+    $$('[data-ignore]', main).forEach((b) => (b.onclick = async () => {
+      const note = prompt('Reason for ignoring this transfer (for the audit log):', 'Unknown sender');
+      if (note === null) return;
+      try { await api('POST', `/admin/onchain/${b.dataset.ignore}/resolve`, { ignore: true, note }); toast('Transfer ignored'); load(); } catch (err) { toast(err.message, true); }
+    }));
     $$('[data-copy]', main).forEach((b) => (b.onclick = async () => { try { await navigator.clipboard.writeText(b.dataset.copy); toast('Copied'); } catch { toast('Copy failed', true); } }));
     const reviewDep = async (id, body, msg) => { try { await api('POST', `/admin/deposits/${id}/review`, body); toast(msg); load(); } catch (err) { toast(err.message, true); } };
     $$('[data-confirm-dep]', main).forEach((b) => (b.onclick = () => {

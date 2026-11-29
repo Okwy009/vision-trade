@@ -27,6 +27,7 @@ async function makeApp(overrides = {}) {
     admin: { email: 'admin@test.local', password: 'adminpass1' },
     ...overrides,
   });
+  if (!overrides.crypto) config.crypto = { ...config.crypto, depositAddress: '' }; // ignore .env crypto settings
   return createApp(config);
 }
 
