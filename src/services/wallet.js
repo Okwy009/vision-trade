@@ -37,7 +37,7 @@ const serializeWithdrawal = (w, { full = false } = {}) =>
     id: Number(w.id),
     userId: Number(w.user_id),
     email: w.email,
-    method: w.method || 'bank_ng',
+    method: w.method || 'bank_transfer',
     amountCents: w.amount_cents,
     feeCents: Number(w.fee_cents || 0),
     receiveCents: w.amount_cents - Number(w.fee_cents || 0),
@@ -65,14 +65,14 @@ class WalletService {
   catalog() {
     const cryptoWallet = !!(this.crypto && this.crypto.enabled);
     return {
-      methods: pm.publicCatalog({ cryptoWallet }), banks: pm.NG_BANKS, dailyWithdrawalCents: this.config.limits.dailyWithdrawalCents,
+      methods: pm.publicCatalog({ cryptoWallet }), banks: pm.BANKS, countries: pm.COUNTRIES, dailyWithdrawalCents: this.config.limits.dailyWithdrawalCents,
       crypto: cryptoWallet ? this.crypto.publicConfig() : null,
     };
   }
 
   // ---------- Deposits ----------
 
-  async deposit(user, { amount, method = 'card', network }) {
+  async deposit(user, { amount, method = 'card', network, country }) {
     const m = pm.getMethod(method);
     if (!m.deposit.enabled) throw new HttpError(400, `${m.name} deposits are not available`);
     if (m.deposit.mode === 'onchain') throw new HttpError(400, 'Send crypto from your connected wallet instead');
@@ -82,6 +82,7 @@ class WalletService {
     if (amountCents < min) throw new HttpError(400, `Minimum ${m.short.toLowerCase()} deposit is $${min / 100}`);
     if (amountCents > max) throw new HttpError(400, `Maximum ${m.short.toLowerCase()} deposit is $${(max / 100).toLocaleString('en-US')}`);
     const net = m.networks ? v.oneOf(network || m.networks[0], 'Network', m.networks) : null;
+    const ctry = m.countries ? v.oneOf(country || m.countries[0], 'Country', m.countries) : null;
     const feeCents = pm.depositFeeCents(m, amountCents);
 
     if (m.deposit.mode === 'instant') {
@@ -105,12 +106,12 @@ class WalletService {
       const { n } = await this.db.get("SELECT COUNT(*) AS n FROM deposits WHERE user_id = ? AND status = 'pending'", [user.id]);
       if (Number(n) >= MAX_OPEN_MANUAL_DEPOSITS) throw new HttpError(400, 'You have too many open deposits. Complete or cancel one first.');
       const reference = pm.newReference('VT-D');
-      const instructions = pm.depositInstructions(m, { reference, network: net, userId: user.id, config: this.config });
+      const instructions = pm.depositInstructions(m, { reference, network: net, country: ctry, userId: user.id, config: this.config });
       const id = await this.db.insert(
         "INSERT INTO deposits (user_id, amount_cents, status, provider, provider_ref, method, fee_cents, reference, details, created_at) VALUES (?,?, 'pending', 'manual', ?, ?, ?, ?, ?, ?)",
         [user.id, amountCents, reference, method, feeCents, reference, JSON.stringify(instructions), nowIso()]
       );
-      await this.db.audit({ actorId: user.id, action: 'deposit.create', targetType: 'deposit', targetId: id, detail: { amountCents, method, network: net } });
+      await this.db.audit({ actorId: user.id, action: 'deposit.create', targetType: 'deposit', targetId: id, detail: { amountCents, method, network: net, country: ctry } });
       return { deposit: serializeDeposit(await this.db.get('SELECT * FROM deposits WHERE id = ?', [id])), checkoutUrl: null };
     });
   }

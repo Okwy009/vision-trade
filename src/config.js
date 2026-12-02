@@ -90,9 +90,16 @@ function buildConfig(overrides = {}) {
 
     // Where users send manual deposits. Leave unset while simulated: the app then shows clearly-marked demo details.
     payIn: {
-      bankName: env.PAYIN_BANK_NAME || '',
       accountName: env.PAYIN_ACCOUNT_NAME || '',
-      accountNumber: env.PAYIN_ACCOUNT_NUMBER || '',
+      usBankName: env.PAYIN_US_BANK_NAME || '',
+      usRoutingNumber: env.PAYIN_US_ROUTING_NUMBER || '',
+      usAccountNumber: env.PAYIN_US_ACCOUNT_NUMBER || '',
+      gbBankName: env.PAYIN_UK_BANK_NAME || '',
+      gbSortCode: env.PAYIN_UK_SORT_CODE || '',
+      gbAccountNumber: env.PAYIN_UK_ACCOUNT_NUMBER || '',
+      auBankName: env.PAYIN_AU_BANK_NAME || '',
+      auBsb: env.PAYIN_AU_BSB || '',
+      auAccountNumber: env.PAYIN_AU_ACCOUNT_NUMBER || '',
       wireBeneficiary: env.PAYIN_WIRE_BENEFICIARY || '',
       wireBank: env.PAYIN_WIRE_BANK || '',
       wireSwift: env.PAYIN_WIRE_SWIFT || '',

@@ -536,8 +536,9 @@ views.orders = async (main) => {
 };
 
 // ---------- Wallet: deposits, withdrawals, payout accounts ----------
-const walletUi = { tab: 'deposit', method: 'card', payoutType: 'bank_ng', openDeposit: null };
+const walletUi = { tab: 'deposit', method: 'card', payoutType: 'bank_transfer', payoutCountry: 'US', depCountry: 'US', openDeposit: null };
 const METHOD_ICONS = {
+  bank_transfer: '<path d="M3 10h18M5 10v8m4-8v8m6-8v8m4-8v8M3 20h18M12 3l9 5H3z"/>',
   bank_ng: '<path d="M3 10h18M5 10v8m4-8v8m6-8v8m4-8v8M3 20h18M12 3l9 5H3z"/>',
   card: '<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M2 10h20M6 15h4"/>',
   crypto_usdt: '<circle cx="12" cy="12" r="9"/><path d="M8 8h8M12 8v9M8.5 11.5c2 .8 5 .8 7 0"/>',
@@ -574,11 +575,27 @@ function instructionsBlock(d, methodName) {
   </div>`;
 }
 
+const COUNTRY_SHORT = { US: 'United States', GB: 'United Kingdom', AU: 'Australia' };
 function payoutFields(type, banks) {
-  if (type === 'bank_ng') return html`
-    <div class="field"><label>Bank</label><select name="bankName" required><option value="">Choose your bank</option>${banks.map((b) => html`<option>${b}</option>`)}</select></div>
-    <div class="field"><label>Account number (10 digits)</label><input name="accountNumber" inputmode="numeric" pattern="[0-9 ]{10,13}" maxlength="13" required placeholder="0123456789"></div>
-    <div class="field"><label>Account name</label><input name="accountName" required minlength="3" maxlength="80" value="${state.user.name}"><div class="small muted">Must be an account in your own name.</div></div>`;
+  if (type === 'bank_transfer') {
+    const c = walletUi.payoutCountry;
+    const bankList = html`<datalist id="bankList">${(banks[c] || []).map((b) => html`<option value="${b}"></option>`)}</datalist>`;
+    const common = html`
+      <div class="field"><label>Bank</label><input name="bankName" list="bankList" required maxlength="80" autocomplete="off" placeholder="Start typing your bank's name">${bankList}</div>
+      <div class="field"><label>Account holder name</label><input name="accountName" required minlength="3" maxlength="80" value="${state.user.name}"><div class="small muted">Must be an account in your own name.</div></div>`;
+    const country = html`<input type="hidden" name="country" value="${c}">
+      <div class="field"><label>Bank country</label><div class="seg">${Object.entries(COUNTRY_SHORT).map(([k, label]) => html`<button type="button" data-pcountry="${k}" class="${c === k ? 'on' : ''}">${label}</button>`)}</div></div>`;
+    if (c === 'GB') return html`${country}${common}
+      <div class="grid cols-2 tight"><div class="field"><label>Sort code</label><input name="sortCode" inputmode="numeric" required maxlength="8" placeholder="20-00-00"></div>
+      <div class="field"><label>Account number (8 digits)</label><input name="accountNumber" inputmode="numeric" required maxlength="8" placeholder="12345678"></div></div>`;
+    if (c === 'AU') return html`${country}${common}
+      <div class="grid cols-2 tight"><div class="field"><label>BSB</label><input name="bsb" inputmode="numeric" required maxlength="7" placeholder="062-000"></div>
+      <div class="field"><label>Account number</label><input name="accountNumber" inputmode="numeric" required maxlength="9" placeholder="12345678"></div></div>`;
+    return html`${country}${common}
+      <div class="grid cols-2 tight"><div class="field"><label>Routing number (ABA, 9 digits)</label><input name="routingNumber" inputmode="numeric" required maxlength="9" placeholder="021000021"></div>
+      <div class="field"><label>Account number</label><input name="accountNumber" inputmode="numeric" required maxlength="17" placeholder="Up to 17 digits"></div></div>
+      <div class="field"><label>Account type</label><select name="accountType"><option value="checking">Checking</option><option value="savings">Savings</option></select></div>`;
+  }
   if (type === 'crypto_usdt') return html`
     <div class="field"><label>Network</label><select name="network"><option value="TRC20">TRON (TRC20) — lower fee</option><option value="ERC20">Ethereum (ERC20)</option></select></div>
     <div class="field"><label>USDT wallet address</label><input name="address" required spellcheck="false" autocomplete="off" placeholder="T… or 0x…"><div class="small muted">Double-check the address and network. Crypto sent to a wrong address cannot be recovered.</div></div>`;
@@ -702,6 +719,7 @@ views.wallet = async (main) => {
           <div>
             <div class="field"><label>Amount (USD)</label><input name="amount" type="number" min="${sel.deposit.minCents / 100}" max="${sel.deposit.maxCents / 100}" step="0.01" required placeholder="${'Min $' + sel.deposit.minCents / 100}"></div>
             <div class="row wrap small field">${[100, 500, 1000, 5000].filter((a) => a * 100 >= sel.deposit.minCents).map((a) => html`<button type="button" class="small" data-dep="${a}">$${a.toLocaleString()}</button>`)}</div>
+            ${sel.countries ? html`<div class="field"><label>Your bank is in</label><select name="country">${sel.countries.map((k) => html`<option value="${k}" ${walletUi.depCountry === k ? 'selected' : ''}>${COUNTRY_SHORT[k]}</option>`)}</select><div class="small muted">Pounds and Australian dollars are converted to US dollars when they arrive.</div></div>` : ''}
             ${sel.networks ? html`<div class="field"><label>Network</label><select name="network">${sel.networks.map((n) => html`<option value="${n}">${n === 'TRC20' ? 'TRON (TRC20)' : 'Ethereum (ERC20)'}</option>`)}</select></div>` : ''}
           </div>
           <div class="summary" id="depSummary"></div>
@@ -738,7 +756,7 @@ views.wallet = async (main) => {
       }</div>
       <form class="card" id="pmForm">
         <h2>Add a payout account</h2>
-        <div class="field"><div class="seg">${withdrawable.map((m) => html`<button type="button" data-ptype="${m.id}" class="${walletUi.payoutType === m.id ? 'on' : ''}">${m.short}</button>`)}</div></div>
+        <div class="field"><div class="seg">${withdrawable.filter((m) => m.id !== 'crypto_wallet').map((m) => html`<button type="button" data-ptype="${m.id}" class="${walletUi.payoutType === m.id ? 'on' : ''}">${m.short}</button>`)}</div></div>
         ${payoutFields(walletUi.payoutType, w.banks)}
         <div class="field"><button class="primary" type="submit">Save account</button></div>
         <p class="small muted">For your security, withdrawals only go to accounts you save here, and new accounts get an extra check.</p>
@@ -847,7 +865,8 @@ views.wallet = async (main) => {
       form.amount.oninput = summary; summary();
       $$('[data-dep]', main).forEach((b) => (b.onclick = () => { form.amount.value = b.dataset.dep; summary(); }));
       onSubmit(form, async (d) => {
-        const r = await api('POST', '/wallet/deposits', { method: sel.id, amount: d.amount, network: d.network });
+        if (d.country) walletUi.depCountry = d.country;
+        const r = await api('POST', '/wallet/deposits', { method: sel.id, amount: d.amount, network: d.network, country: d.country });
         if (r.deposit.status === 'succeeded') { toast(`${fmt.usd(r.deposit.amountCents)} added to your account`); walletUi.tab = 'history'; }
         else toast('Payment details ready — send the transfer and include your reference');
         load();
@@ -883,6 +902,7 @@ views.wallet = async (main) => {
 
     if (tab === 'accounts') {
       $$('[data-ptype]', main).forEach((b) => (b.onclick = () => { walletUi.payoutType = b.dataset.ptype; load(); }));
+      $$('[data-pcountry]', main).forEach((b) => (b.onclick = () => { walletUi.payoutCountry = b.dataset.pcountry; load(); }));
       onSubmit($('#pmForm', main), async (d) => {
         await api('POST', '/wallet/payout-methods', { type: walletUi.payoutType, details: d });
         toast('Payout account saved'); walletUi.tab = 'withdraw'; load();
@@ -946,7 +966,7 @@ views.admin = async (main) => {
     ]);
     const onchain = await api('GET', '/admin/onchain').catch(() => ({ enabled: false, transfers: [] }));
     const needsReview = onchain.transfers.filter((t) => t.status === 'unmatched');
-    const METHOD_SHORT = { bank_ng: 'Bank (NG)', card: 'Card', crypto_usdt: 'USDT', wire_usd: 'Wire', crypto_wallet: 'Wallet' };
+    const METHOD_SHORT = { bank_transfer: 'Bank', bank_ng: 'Bank (NG)', card: 'Card', crypto_usdt: 'USDT', wire_usd: 'Wire', crypto_wallet: 'Wallet' };
     const detailRows = (d) => (d ? Object.entries(d).map(([k, val]) => html`<div><span class="muted">${k.replace(/([A-Z])/g, ' $1').toLowerCase()}</span><span class="num">${val}</span><button type="button" class="small" data-copy="${val}">Copy</button></div>`) : html`<div class="muted">Legacy request: ${'see destination'}</div>`);
     const sum = (k) => an.series.reduce((t, d) => t + d[k], 0);
     main.innerHTML = html`

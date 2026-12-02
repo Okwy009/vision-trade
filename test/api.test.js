@@ -84,7 +84,7 @@ test('register, deposit, trade, withdraw end to end', async () => {
   assert.deepEqual((await api('GET', '/wallet')).body.balances, before);
 
   // Withdrawal holds funds
-  r = await api('POST', '/wallet/payout-methods', { type: 'bank_ng', details: { bankName: 'Zenith Bank', accountNumber: '0123456789', accountName: 'Test User' } });
+  r = await api('POST', '/wallet/payout-methods', { type: 'bank_transfer', details: { country: 'US', bankName: 'Chase (JPMorgan Chase Bank)', routingNumber: '021000021', accountNumber: '123456789', accountName: 'Test User' } });
   assert.equal(r.status, 201);
   const payoutMethodId = r.body.payoutMethod.id;
   r = await api('POST', '/wallet/withdrawals', { amount: 500, payoutMethodId, idempotencyKey: 'wd-1' });
