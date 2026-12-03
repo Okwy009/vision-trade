@@ -99,6 +99,14 @@ function validRouting(r) {
   return (3 * (d[0] + d[3] + d[6]) + 7 * (d[1] + d[4] + d[7]) + (d[2] + d[5] + d[8])) % 10 === 0;
 }
 
+// The bank a deposit is sent from: one of the listed banks, or another bank the user types in.
+function cleanSenderBank(name) {
+  const s = String(name || '').replace(/\s+/g, ' ').trim();
+  if (s.length < 2) throw new HttpError(400, 'Choose the bank you are sending from');
+  if (s.length > 80) throw new HttpError(400, 'Bank name is too long');
+  return s;
+}
+
 function getMethod(id) {
   const m = METHODS[id];
   if (!m) throw new HttpError(400, `Method must be one of: ${METHOD_IDS.filter((x) => !METHODS[x].hidden).join(', ')}`);
@@ -257,6 +265,6 @@ function publicCatalog({ cryptoWallet = false } = {}) {
 }
 
 module.exports = {
-  METHODS, METHOD_IDS, COUNTRIES, BANKS, getMethod, depositFeeCents, withdrawalFeeCents, newReference,
+  METHODS, METHOD_IDS, COUNTRIES, BANKS, cleanSenderBank, getMethod, depositFeeCents, withdrawalFeeCents, newReference,
   validatePayoutDetails, payoutLabel, depositInstructions, publicCatalog,
 };

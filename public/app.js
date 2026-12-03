@@ -568,6 +568,7 @@ const statusBadge = ([cls, label]) => html`<span class="badge ${cls}">${label}</
 function instructionsBlock(d, methodName) {
   return html`<div class="dep-open" data-open-dep="${d.id}">
     <div class="row"><strong>${methodName}</strong> · <span class="num">${fmt.usd(d.amountCents)}</span><span class="spacer"></span>${statusBadge(depositStatus(d))}</div>
+    ${d.fromBank ? html`<div class="small muted">Sending from ${d.fromBank} (${COUNTRY_SHORT[d.fromCountry] || d.fromCountry})</div>` : ''}
     <p class="small muted">${d.sentAt ? 'Thanks. We are checking for your payment and will credit your account as soon as it is confirmed.' : 'Send exactly this amount using the details below. Always include the reference so we can match your payment.'}</p>
     <div class="kv">${d.instructions.map(([k, val]) => html`<div><span class="muted">${k}</span><span class="num">${val}</span>${k === 'Important' ? '' : html`<button type="button" class="small" data-copy="${val}">Copy</button>`}</div>`)}</div>
     <p class="small warn-text">Demo mode: these are not real payment details. Do not send real money.</p>
@@ -576,12 +577,35 @@ function instructionsBlock(d, methodName) {
 }
 
 const COUNTRY_SHORT = { US: 'United States', GB: 'United Kingdom', AU: 'Australia' };
+const OTHER_BANK = '__other';
+const bankOptions = (list) => html`<option value="" disabled selected>Select your bank</option>${list.map((b) => html`<option value="${b}">${b}</option>`)}<option value="${OTHER_BANK}">My bank isn't listed</option>`;
+// A dropdown of the country's banks, plus a text box that appears for a bank that isn't listed.
+function bankPicker(label, list) {
+  return html`<div class="field"><label>${label}</label><select name="bankName" required data-bank-select>${bankOptions(list)}</select>
+    <input name="otherBank" class="hidden" maxlength="80" autocomplete="off" placeholder="Type your bank's name" data-other-bank></div>`;
+}
+function wireBankPicker(root) {
+  const sel = $('[data-bank-select]', root);
+  const other = $('[data-other-bank]', root);
+  if (!sel || !other) return;
+  sel.onchange = () => {
+    const show = sel.value === OTHER_BANK;
+    other.classList.toggle('hidden', !show);
+    other.required = show;
+    if (show) other.focus();
+  };
+}
+// Turns the picker's two fields into one bank name before sending.
+function takeBankName(d) {
+  if (d.bankName === OTHER_BANK) d.bankName = (d.otherBank || '').trim();
+  delete d.otherBank;
+  return d;
+}
 function payoutFields(type, banks) {
   if (type === 'bank_transfer') {
     const c = walletUi.payoutCountry;
-    const bankList = html`<datalist id="bankList">${(banks[c] || []).map((b) => html`<option value="${b}"></option>`)}</datalist>`;
     const common = html`
-      <div class="field"><label>Bank</label><input name="bankName" list="bankList" required maxlength="80" autocomplete="off" placeholder="Start typing your bank's name">${bankList}</div>
+      ${bankPicker(`Bank in ${COUNTRY_SHORT[c]}`, banks[c] || [])}
       <div class="field"><label>Account holder name</label><input name="accountName" required minlength="3" maxlength="80" value="${state.user.name}"><div class="small muted">Must be an account in your own name.</div></div>`;
     const country = html`<input type="hidden" name="country" value="${c}">
       <div class="field"><label>Bank country</label><div class="seg">${Object.entries(COUNTRY_SHORT).map(([k, label]) => html`<button type="button" data-pcountry="${k}" class="${c === k ? 'on' : ''}">${label}</button>`)}</div></div>`;
@@ -719,7 +743,10 @@ views.wallet = async (main) => {
           <div>
             <div class="field"><label>Amount (USD)</label><input name="amount" type="number" min="${sel.deposit.minCents / 100}" max="${sel.deposit.maxCents / 100}" step="0.01" required placeholder="${'Min $' + sel.deposit.minCents / 100}"></div>
             <div class="row wrap small field">${[100, 500, 1000, 5000].filter((a) => a * 100 >= sel.deposit.minCents).map((a) => html`<button type="button" class="small" data-dep="${a}">$${a.toLocaleString()}</button>`)}</div>
-            ${sel.countries ? html`<div class="field"><label>Your bank is in</label><select name="country">${sel.countries.map((k) => html`<option value="${k}" ${walletUi.depCountry === k ? 'selected' : ''}>${COUNTRY_SHORT[k]}</option>`)}</select><div class="small muted">Pounds and Australian dollars are converted to US dollars when they arrive.</div></div>` : ''}
+            ${sel.countries ? html`<input type="hidden" name="country" value="${walletUi.depCountry}">
+              <div class="field"><label>Your bank is in</label><div class="seg">${sel.countries.map((k) => html`<button type="button" data-dcountry="${k}" class="${walletUi.depCountry === k ? 'on' : ''}">${COUNTRY_SHORT[k]}</button>`)}</div>
+              <div class="small muted">Pounds and Australian dollars are converted to US dollars when they arrive.</div></div>
+              <div data-dep-bank>${bankPicker('Which bank are you sending from?', w.banks[walletUi.depCountry] || [])}</div>` : ''}
             ${sel.networks ? html`<div class="field"><label>Network</label><select name="network">${sel.networks.map((n) => html`<option value="${n}">${n === 'TRC20' ? 'TRON (TRC20)' : 'Ethereum (ERC20)'}</option>`)}</select></div>` : ''}
           </div>
           <div class="summary" id="depSummary"></div>
@@ -864,9 +891,21 @@ views.wallet = async (main) => {
       };
       form.amount.oninput = summary; summary();
       $$('[data-dep]', main).forEach((b) => (b.onclick = () => { form.amount.value = b.dataset.dep; summary(); }));
+      if (sel.countries) {
+        wireBankPicker(form);
+        // Switching country swaps the bank list in place, so the amount already typed is kept.
+        $$('[data-dcountry]', form).forEach((b) => (b.onclick = () => {
+          walletUi.depCountry = b.dataset.dcountry;
+          form.country.value = walletUi.depCountry;
+          $$('[data-dcountry]', form).forEach((x) => x.classList.toggle('on', x === b));
+          $('[data-dep-bank]', form).innerHTML = bankPicker('Which bank are you sending from?', w.banks[walletUi.depCountry] || []).s;
+          wireBankPicker(form);
+        }));
+      }
       onSubmit(form, async (d) => {
         if (d.country) walletUi.depCountry = d.country;
-        const r = await api('POST', '/wallet/deposits', { method: sel.id, amount: d.amount, network: d.network, country: d.country });
+        if (sel.countries) takeBankName(d);
+        const r = await api('POST', '/wallet/deposits', { method: sel.id, amount: d.amount, network: d.network, country: d.country, fromBank: d.bankName });
         if (r.deposit.status === 'succeeded') { toast(`${fmt.usd(r.deposit.amountCents)} added to your account`); walletUi.tab = 'history'; }
         else toast('Payment details ready — send the transfer and include your reference');
         load();
@@ -903,7 +942,9 @@ views.wallet = async (main) => {
     if (tab === 'accounts') {
       $$('[data-ptype]', main).forEach((b) => (b.onclick = () => { walletUi.payoutType = b.dataset.ptype; load(); }));
       $$('[data-pcountry]', main).forEach((b) => (b.onclick = () => { walletUi.payoutCountry = b.dataset.pcountry; load(); }));
+      wireBankPicker($('#pmForm', main));
       onSubmit($('#pmForm', main), async (d) => {
+        if (walletUi.payoutType === 'bank_transfer') takeBankName(d);
         await api('POST', '/wallet/payout-methods', { type: walletUi.payoutType, details: d });
         toast('Payout account saved'); walletUi.tab = 'withdraw'; load();
       });
@@ -1003,7 +1044,7 @@ views.admin = async (main) => {
         <p class="small muted">Bank, wire and USDT deposits. Match the reference and amount against your bank or wallet statement before confirming.</p>${
         pendingDeps.length
           ? html`<div class="table-wrap"><table><thead><tr><th>Reference</th><th>User</th><th>Method</th><th class="right">Expected</th><th>Created</th><th>User says</th><th></th></tr></thead><tbody>${pendingDeps.map(
-              (d) => html`<tr><td class="num">${d.reference}</td><td>${d.email}</td><td>${METHOD_SHORT[d.method] || d.method}</td><td class="right num">${fmt.usd(d.amountCents)}</td><td class="small muted">${fmt.date(d.createdAt)}</td>
+              (d) => html`<tr><td class="num">${d.reference}</td><td>${d.email}</td><td>${METHOD_SHORT[d.method] || d.method}${d.fromBank ? html`<div class="small muted">From ${d.fromBank}${d.fromCountry ? ` (${d.fromCountry === 'GB' ? 'UK' : d.fromCountry})` : ''}</div>` : ''}</td><td class="right num">${fmt.usd(d.amountCents)}</td><td class="small muted">${fmt.date(d.createdAt)}</td>
                 <td>${d.sentAt ? html`<span class="badge pending">Sent ${fmt.date(d.sentAt)}</span>` : html`<span class="small muted">Not sent yet</span>`}</td>
                 <td class="right"><button class="small buy" data-confirm-dep="${d.id}" data-amount="${d.amountCents / 100}">Confirm received</button> <button class="small" data-reject-dep="${d.id}">Reject</button></td></tr>`
             )}</tbody></table></div>`

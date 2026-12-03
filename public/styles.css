@@ -385,3 +385,7 @@ details.pd .kv > div > span.num { white-space: normal; min-width: 200px; max-wid
 @media (max-width: 980px) { .pm-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .notice { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, var(--panel)); font-size: 14px; line-height: 1.55; }
 .notice a { color: var(--accent); }
+
+.hidden { display: none !important; }
+[data-other-bank] { margin-top: 8px; }
+#depForm .row.wrap + input + .field, #depForm .row.wrap + .field, [data-dep-bank] { margin-top: 12px; display: block; }

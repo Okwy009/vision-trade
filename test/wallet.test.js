@@ -63,14 +63,18 @@ test('bank transfer deposit waits for admin confirmation', async () => {
   const api = await newUser('bank@example.com');
   assert.equal((await api('POST', '/wallet/deposits', { method: 'bank_ng', amount: 1000 })).status, 400); // retired
   assert.equal((await api('POST', '/wallet/deposits', { method: 'bank_transfer', amount: 1000, country: 'NG' })).status, 400);
-  const uk = (await api('POST', '/wallet/deposits', { method: 'bank_transfer', amount: 1000, country: 'GB' })).body.deposit;
+  const uk = (await api('POST', '/wallet/deposits', { method: 'bank_transfer', amount: 1000, country: 'GB', fromBank: 'Monzo' })).body.deposit;
   assert.ok(uk.instructions.some(([k]) => k === 'Sort code'));
-  const au = (await api('POST', '/wallet/deposits', { method: 'bank_transfer', amount: 1000, country: 'AU' })).body.deposit;
+  const au = (await api('POST', '/wallet/deposits', { method: 'bank_transfer', amount: 1000, country: 'AU', fromBank: 'Westpac' })).body.deposit;
   assert.ok(au.instructions.some(([k]) => k === 'BSB'));
   await api('DELETE', `/wallet/deposits/${uk.id}`); await api('DELETE', `/wallet/deposits/${au.id}`);
-  let r = await api('POST', '/wallet/deposits', { method: 'bank_transfer', amount: 1000, country: 'US' });
+  assert.equal((await api('POST', '/wallet/deposits', { method: 'bank_transfer', amount: 1000, country: 'US' })).status, 400); // sender bank required
+  let r = await api('POST', '/wallet/deposits', { method: 'bank_transfer', amount: 1000, country: 'US', fromBank: 'Chase (JPMorgan Chase Bank)' });
   assert.equal(r.status, 201);
   const d = r.body.deposit;
+  assert.equal(d.fromBank, 'Chase (JPMorgan Chase Bank)');
+  assert.equal(d.fromCountry, 'US');
+  assert.equal(uk.fromBank, 'Monzo');
   assert.equal(d.status, 'pending');
   assert.ok(d.instructions.some(([k, val]) => k === 'Memo / reference' && val === d.reference));
   assert.ok(d.instructions.some(([k]) => k === 'Routing number (ACH)'));

@@ -15,6 +15,13 @@ const parseJson = (s, fallback) => {
   try { return s ? JSON.parse(s) : fallback; } catch { return fallback; }
 };
 
+// Older deposits stored just the instruction rows; newer ones also record which bank the money comes from.
+const depositDetails = (raw) => {
+  const det = parseJson(raw, []);
+  if (Array.isArray(det)) return { instructions: det, fromBank: null, fromCountry: null };
+  return { instructions: det.instructions || [], fromBank: det.fromBank || null, fromCountry: det.fromCountry || null };
+};
+
 const serializeDeposit = (d) =>
   d && {
     id: Number(d.id),
@@ -25,7 +32,7 @@ const serializeDeposit = (d) =>
     feeCents: Number(d.fee_cents || 0),
     status: d.status,
     reference: d.reference || d.provider_ref,
-    instructions: parseJson(d.details, []),
+    ...depositDetails(d.details),
     sentAt: d.sent_at,
     reviewNote: d.review_note,
     createdAt: d.created_at,
@@ -72,7 +79,7 @@ class WalletService {
 
   // ---------- Deposits ----------
 
-  async deposit(user, { amount, method = 'card', network, country }) {
+  async deposit(user, { amount, method = 'card', network, country, fromBank }) {
     const m = pm.getMethod(method);
     if (!m.deposit.enabled) throw new HttpError(400, `${m.name} deposits are not available`);
     if (m.deposit.mode === 'onchain') throw new HttpError(400, 'Send crypto from your connected wallet instead');
@@ -83,6 +90,7 @@ class WalletService {
     if (amountCents > max) throw new HttpError(400, `Maximum ${m.short.toLowerCase()} deposit is $${(max / 100).toLocaleString('en-US')}`);
     const net = m.networks ? v.oneOf(network || m.networks[0], 'Network', m.networks) : null;
     const ctry = m.countries ? v.oneOf(country || m.countries[0], 'Country', m.countries) : null;
+    const sender = ctry ? pm.cleanSenderBank(fromBank) : null;
     const feeCents = pm.depositFeeCents(m, amountCents);
 
     if (m.deposit.mode === 'instant') {
@@ -109,9 +117,9 @@ class WalletService {
       const instructions = pm.depositInstructions(m, { reference, network: net, country: ctry, userId: user.id, config: this.config });
       const id = await this.db.insert(
         "INSERT INTO deposits (user_id, amount_cents, status, provider, provider_ref, method, fee_cents, reference, details, created_at) VALUES (?,?, 'pending', 'manual', ?, ?, ?, ?, ?, ?)",
-        [user.id, amountCents, reference, method, feeCents, reference, JSON.stringify(instructions), nowIso()]
+        [user.id, amountCents, reference, method, feeCents, reference, JSON.stringify(sender ? { instructions, fromBank: sender, fromCountry: ctry } : instructions), nowIso()]
       );
-      await this.db.audit({ actorId: user.id, action: 'deposit.create', targetType: 'deposit', targetId: id, detail: { amountCents, method, network: net, country: ctry } });
+      await this.db.audit({ actorId: user.id, action: 'deposit.create', targetType: 'deposit', targetId: id, detail: { amountCents, method, network: net, country: ctry, fromBank: sender } });
       return { deposit: serializeDeposit(await this.db.get('SELECT * FROM deposits WHERE id = ?', [id])), checkoutUrl: null };
     });
   }
