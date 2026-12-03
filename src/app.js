@@ -44,7 +44,13 @@ async function createApp(config) {
   app.use('/api', (req, res, next) => (req.path.startsWith('/webhooks/') ? next() : express.json({ limit: '20kb' })(req, res, next)));
   app.use('/api', csrfGuard);
   app.use('/api', apiRouter({ db, config, market, trading, wallet, autoInvest, invest, payments, crypto }));
-  app.use(express.static(path.join(__dirname, '..', 'public'), { index: 'index.html', maxAge: config.isProd ? '1h' : 0 }));
+  // Page code and styles are checked for updates on every visit (cheap: unchanged files return 304),
+  // so after a deploy browsers never run old page code against the new server.
+  app.use(express.static(path.join(__dirname, '..', 'public'), {
+    index: 'index.html',
+    maxAge: config.isProd ? '1h' : 0,
+    setHeaders: (res, file) => { if (/\.(html|js|css)$/.test(file)) res.setHeader('Cache-Control', 'no-cache'); },
+  }));
   app.use(errorHandler);
 
   const start = () => {
