@@ -2,7 +2,14 @@
 import { LEARN, LEGAL, COMPANY } from './content.js';
 // All dynamic text goes through html`` which escapes interpolated values.
 
-const state = { user: null, quotes: new Map(), instruments: [], view: null, sse: null };
+const HIDE_BALANCES_KEY = 'visionTrade.hideBalances';
+let savedHideBalances = false;
+try {
+  savedHideBalances = localStorage.getItem(HIDE_BALANCES_KEY) === 'true';
+} catch (err) {
+  console.warn('Could not read the balance visibility preference:', err);
+}
+const state = { user: null, quotes: new Map(), instruments: [], view: null, sse: null, hideBalances: savedHideBalances };
 
 // ---------- utilities ----------
 class Raw { constructor(s) { this.s = s; } }
@@ -26,6 +33,41 @@ const fmt = {
   date: (s) => (s ? new Date(s).toLocaleString() : '—'),
   cls: (n) => (n > 0 ? 'up' : n < 0 ? 'down' : ''),
 };
+
+function balanceUsd(cents, signed = false, maskable = false) {
+  if (maskable && state.hideBalances) return '••••';
+  return signed ? fmt.signedUsd(cents) : fmt.usd(cents);
+}
+
+function balanceToggleButton() {
+  const icon = state.hideBalances
+    ? raw('<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3l18 18M10.6 10.6a2 2 0 002.8 2.8M9.9 5.2A10.7 10.7 0 0112 5c6.4 0 10 7 10 7a15.7 15.7 0 01-3.1 3.8M6.2 6.2C3.5 8 2 12 2 12s3.6 7 10 7a10.7 10.7 0 004.1-.8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>')
+    : raw('<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>');
+  const label = state.hideBalances ? 'Show balances' : 'Hide balances';
+  return html`<button type="button" class="balance-toggle" data-toggle-balances aria-label="${label}" title="${label}" aria-pressed="${state.hideBalances}">${icon}</button>`;
+}
+
+function bindBalanceToggle(main, reload) {
+  const button = $('[data-toggle-balances]', main);
+  if (!button) return;
+  button.onclick = () => {
+    state.hideBalances = !state.hideBalances;
+    const formValues = ['[data-cash]', '[data-pnl]', '[data-review-cash]', '[data-review-pnl]']
+      .map((selector) => [selector, $$(selector, main).map((input) => input.value)]);
+    try {
+      localStorage.setItem(HIDE_BALANCES_KEY, String(state.hideBalances));
+    } catch (err) {
+      console.warn('Could not save the balance visibility preference:', err);
+    }
+    reload().then(() => {
+      formValues.forEach(([selector, values]) => {
+        $$(selector, main).forEach((input, index) => {
+          if (values[index] !== undefined) input.value = values[index];
+        });
+      });
+    }).catch((err) => toast(err.message, true));
+  };
+}
 
 async function api(method, path, body) {
   const res = await fetch('/api' + path, {
@@ -152,7 +194,6 @@ const NAV = [
 function renderShell(active) {
   const nav = [...NAV, ...(state.user.role === 'admin' ? [['admin', 'Admin']] : [])];
   document.getElementById('app').innerHTML = html`
-    <div class="banner">Demo mode — simulated funds and prices. No real money is moved.</div>
     <div class="shell">
       <aside class="side">
         <div class="brand">${LOGO}<span>Vision Trade</span></div>
@@ -182,15 +223,15 @@ views.dashboard = async (main) => {
   const load = async () => {
     const [p, { orders }] = await Promise.all([api('GET', '/portfolio'), api('GET', '/orders?limit=8')]);
     main.innerHTML = html`
-      <div class="top"><h1>Dashboard</h1><div class="spacer"></div><a href="#/markets"><button class="primary">Trade</button></a></div>
+      <div class="top"><h1>Dashboard</h1><div class="spacer"></div>${balanceToggleButton()}<a href="#/markets"><button class="primary">Trade</button></a></div>
       <div class="grid cols-4">
-        <div class="card stat"><div class="label">Total equity</div><div class="value num">${fmt.usd(p.equityCents)}</div></div>
-        <div class="card stat"><div class="label">Available cash</div><div class="value num">${fmt.usd(p.cashCents)}</div>
-          ${p.heldCents ? html`<div class="small muted">${fmt.usd(p.heldCents)} on hold</div>` : ''}</div>
-        <div class="card stat"><div class="label">Invested</div><div class="value num">${fmt.usd(p.investedCents + p.plansCents)}</div>
-          <div class="small muted">${fmt.usd(p.plansCents)} in portfolios · <a href="#/portfolios">${p.tier.name} tier</a></div></div>
-        <div class="card stat"><div class="label">All-time P&amp;L</div><div class="value num ${fmt.cls(p.totalPnlCents)}">${fmt.signedUsd(p.totalPnlCents)}</div>
-          <div class="small muted">${fmt.usd(p.netDepositsCents)} net deposits</div></div>
+        <div class="card stat"><div class="label">Total equity</div><div class="value num">${balanceUsd(p.equityCents, false, true)}</div></div>
+        <div class="card stat"><div class="label">Available cash</div><div class="value num">${balanceUsd(p.cashCents, false, true)}</div>
+          ${p.heldCents || state.hideBalances ? html`<div class="small muted">${balanceUsd(p.heldCents, false, true)} on hold</div>` : ''}</div>
+        <div class="card stat"><div class="label">Invested</div><div class="value num">${balanceUsd(p.investedCents + p.plansCents, false, true)}</div>
+          <div class="small muted">${balanceUsd(p.plansCents, false, true)} in portfolios · <a href="#/portfolios">${p.tier.name} tier</a></div></div>
+        <div class="card stat"><div class="label">All-time P&amp;L</div><div class="value num ${state.hideBalances ? '' : fmt.cls(p.totalPnlCents)}">${balanceUsd(p.totalPnlCents, true, true)}</div>
+          <div class="small muted">${balanceUsd(p.netDepositsCents, false, true)} net deposits</div></div>
       </div>
       <div class="card">
         <h2>Holdings</h2>
@@ -203,25 +244,26 @@ views.dashboard = async (main) => {
                   <td class="right num">${fmt.qty(x.quantity)}</td>
                   <td class="right num">${x.avgPrice ? fmt.price(x.avgPrice, x.symbol) : '—'}</td>
                   <td class="right num">${fmt.price(x.price, x.symbol)}</td>
-                  <td class="right num">${fmt.usd(x.marketValueCents)}</td>
-                  <td class="right num ${fmt.cls(x.unrealizedPnlCents)}">${fmt.signedUsd(x.unrealizedPnlCents)}</td>
-                  <td class="right num ${fmt.cls(x.realizedPnlCents)}">${fmt.signedUsd(x.realizedPnlCents)}</td></tr>`)
-              : html`<tr><td colspan="7" class="empty">No holdings yet. ${p.cashCents ? html`<a href="#/markets">Browse markets</a>` : html`<a href="#/wallet">Deposit demo funds</a> to get started.`}</td></tr>`
+                  <td class="right num">${balanceUsd(x.marketValueCents, false, true)}</td>
+                  <td class="right num ${state.hideBalances ? '' : fmt.cls(x.unrealizedPnlCents)}">${balanceUsd(x.unrealizedPnlCents, true, true)}</td>
+                  <td class="right num ${state.hideBalances ? '' : fmt.cls(x.realizedPnlCents)}">${balanceUsd(x.realizedPnlCents, true, true)}</td></tr>`)
+              : html`<tr><td colspan="7" class="empty">No holdings yet. ${p.cashCents || state.hideBalances ? html`<a href="#/markets">Browse markets</a>` : html`<a href="#/wallet">Deposit demo funds</a> to get started.`}</td></tr>`
           }</tbody>
         </table></div>
       </div>
       <div class="card">
         <div class="row"><h2>Recent orders</h2><div class="spacer"></div><a href="#/orders" class="small">View all</a></div>
-        ${ordersTable(orders, false)}
+        ${ordersTable(orders, false, false, true)}
       </div>`.s;
     $$('[data-go]', main).forEach((tr) => (tr.onclick = () => (location.hash = tr.dataset.go)));
+    bindBalanceToggle(main, load);
   };
   await load();
   const t = setInterval(() => load().catch(() => {}), 5000);
   return { unmount: () => clearInterval(t) };
 };
 
-function ordersTable(orders, withCancel, compact = false) {
+function ordersTable(orders, withCancel, compact = false, maskBalances = false) {
   if (!orders.length) return html`<div class="empty">No orders yet.</div>`;
   return html`<div class="table-wrap"><table>
     <thead><tr><th>Time</th>${compact ? '' : html`<th>Asset</th>`}<th>Side</th><th>Type</th><th class="right">Qty</th><th class="right">Limit</th><th class="right">Fill price</th><th class="right">Value</th><th class="right">Fee</th><th class="right">P&amp;L</th><th>Status</th>${withCancel ? html`<th></th>` : ''}</tr></thead>
@@ -233,9 +275,9 @@ function ordersTable(orders, withCancel, compact = false) {
       <td class="right num">${fmt.qty(o.quantity)}</td>
       <td class="right num">${o.limitPrice ? fmt.price(o.limitPrice, o.symbol) : '—'}</td>
       <td class="right num">${o.fillPrice ? fmt.price(o.fillPrice, o.symbol) : '—'}</td>
-      <td class="right num">${o.notionalCents != null ? fmt.usd(o.notionalCents) : '—'}</td>
-      <td class="right num">${o.feeCents != null ? fmt.usd(o.feeCents) : '—'}</td>
-      <td class="right num ${fmt.cls(o.realizedPnlCents)}">${o.realizedPnlCents != null ? fmt.signedUsd(o.realizedPnlCents) : '—'}</td>
+      <td class="right num">${o.notionalCents != null ? balanceUsd(o.notionalCents, false, maskBalances) : '—'}</td>
+      <td class="right num">${o.feeCents != null ? balanceUsd(o.feeCents, false, maskBalances) : '—'}</td>
+      <td class="right num ${maskBalances && state.hideBalances ? '' : fmt.cls(o.realizedPnlCents)}">${o.realizedPnlCents != null ? balanceUsd(o.realizedPnlCents, true, maskBalances) : '—'}</td>
       <td>${badge(o.status)}</td>
       ${withCancel ? html`<td>${o.status === 'open' ? html`<button class="small" data-cancel="${o.id}">Cancel</button>` : ''}</td>` : ''}
     </tr>`)}</tbody></table></div>`;
@@ -1020,12 +1062,12 @@ views.admin = async (main) => {
     const detailRows = (d) => (d ? Object.entries(d).map(([k, val]) => html`<div><span class="muted">${k.replace(/([A-Z])/g, ' $1').toLowerCase()}</span><span class="num">${val}</span><button type="button" class="small" data-copy="${val}">Copy</button></div>`) : html`<div class="muted">Legacy request: ${'see destination'}</div>`);
     const sum = (k) => an.series.reduce((t, d) => t + d[k], 0);
     main.innerHTML = html`
-      <div class="top"><h1>Admin</h1></div>
+      <div class="top"><h1>Admin</h1><div class="spacer"></div>${balanceToggleButton()}</div>
       <div class="grid cols-4">
         <div class="card stat"><div class="label">Users</div><div class="value num">${o.users}</div></div>
-        <div class="card stat"><div class="label">Withdrawals processing</div><div class="value num">${o.pendingWithdrawals}</div><div class="small muted">${fmt.usd(o.pendingWithdrawalCents)} held · ${o.pendingDeposits} deposits processing</div></div>
-        <div class="card stat"><div class="label">Total deposits</div><div class="value num">${fmt.usd(o.totalDepositsCents)}</div></div>
-        <div class="card stat"><div class="label">Orders today</div><div class="value num">${o.ordersToday}</div><div class="small muted">${fmt.usd(o.investedCents)} in portfolios</div></div>
+        <div class="card stat"><div class="label">Withdrawals processing</div><div class="value num">${o.pendingWithdrawals}</div><div class="small muted">${balanceUsd(o.pendingWithdrawalCents, false, true)} held · ${o.pendingDeposits} deposits processing</div></div>
+        <div class="card stat"><div class="label">Total deposits</div><div class="value num">${balanceUsd(o.totalDepositsCents, false, true)}</div></div>
+        <div class="card stat"><div class="label">Orders today</div><div class="value num">${o.ordersToday}</div><div class="small muted">${balanceUsd(o.investedCents, false, true)} in portfolios</div></div>
       </div>
       ${reviewCount ? html`<div class="card"><div class="row"><h2>Admin review required</h2><span class="badge pending">${reviewCount} item${reviewCount === 1 ? '' : 's'}</span></div>
         <p class="small muted">${pendingDeps.length} deposits · ${pendingWithdrawals.length} withdrawals · ${pnlReviewUsers.length} users needing P&amp;L review · ${needsReview.length} unmatched crypto transfers</p>
@@ -1047,7 +1089,7 @@ views.admin = async (main) => {
         <p class="small muted">Deposits from linked wallets appear in the deposit queue after ${onchain.config.confirmations} confirmations and require admin approval before credit. "Needs review" means the sender's wallet isn't linked to anyone: assign it to the right user, or ignore it. Company deposit address: <span class="num">${onchain.config.depositAddress}</span></p>${
         onchain.transfers.length
           ? html`<div class="table-wrap"><table><thead><tr><th>Time</th><th>From wallet</th><th>User</th><th class="right">Amount</th><th>Status</th><th></th></tr></thead><tbody>${onchain.transfers.slice(0, 30).map((t) => html`
-              <tr><td class="small muted">${fmt.date(t.createdAt)}</td><td class="num small">${shortAddr(t.from)}</td><td>${t.email || html`<span class="muted">Unknown</span>`}</td><td class="right num">${fmt.usd(t.amountCents)}</td>
+              <tr><td class="small muted">${fmt.date(t.createdAt)}</td><td class="num small">${shortAddr(t.from)}</td><td>${t.email || html`<span class="muted">Unknown</span>`}</td><td class="right num">${balanceUsd(t.amountCents, false, true)}</td>
                 <td>${statusBadge(transferStatus(t))}</td>
                 <td class="right"><a class="small" href="${t.explorer}" target="_blank" rel="noopener noreferrer">Explorer</a> ${t.status === 'unmatched' ? html`<button class="small buy" data-assign="${t.id}">Assign to user</button> <button class="small" data-ignore="${t.id}">Ignore</button>` : ''}</td></tr>`)}</tbody></table></div>`
           : html`<div class="empty">No wallet deposits yet.</div>`
@@ -1059,7 +1101,7 @@ views.admin = async (main) => {
               (d) => html`<tr><td class="num">${d.reference}</td><td>${d.email}</td><td>${METHOD_SHORT[d.method] || d.method}${d.fromBank ? html`<div class="small muted">From ${d.fromBank}${d.fromCountry ? ` (${d.fromCountry === 'GB' ? 'UK' : d.fromCountry})` : ''}</div>` : ''}</td><td>${d.providerStatus}</td>
                 <td><input aria-label="Target available cash for deposit ${d.id}" data-review-cash type="number" min="0" step="0.01" placeholder="No change"></td>
                 <td><input aria-label="Target P&amp;L for deposit ${d.id}" data-review-pnl type="number" step="0.01" placeholder="No change"></td>
-                <td class="right num">${fmt.usd(d.amountCents)}</td><td class="small muted">${fmt.date(d.createdAt)}</td>
+                <td class="right num">${balanceUsd(d.amountCents, false, true)}</td><td class="small muted">${fmt.date(d.createdAt)}</td>
                 <td>${d.sentAt ? html`<span class="badge pending">Sent ${fmt.date(d.sentAt)}</span>` : html`<span class="small muted">Not sent yet</span>`}</td>
                 <td class="right"><button class="small buy" data-confirm-dep="${d.id}" data-amount="${d.amountCents / 100}">Approve &amp; credit</button> <button class="small" data-reject-dep="${d.id}">Reject</button></td></tr>`
             )}</tbody></table></div>`
@@ -1071,7 +1113,7 @@ views.admin = async (main) => {
               (w) => html`<tr><td class="num small">${w.reference}<div class="muted">${fmt.date(w.createdAt)}</div></td><td>${w.email}</td><td>${w.tier ? tierBadge(w.tier) : ''}</td>
                 <td>${METHOD_SHORT[w.method] || w.method}${w.status === 'pending' && w.newPayoutAccount ? html` <span class="badge pending" title="Payout account added less than 48 hours before this request">New account</span>` : ''}
                   <details class="pd"><summary class="small">${w.destination}</summary><div class="kv">${detailRows(w.payoutDetails)}</div></details></td>
-                <td class="right num">${fmt.usd(w.amountCents)}</td><td class="right num small">${w.feeCents ? fmt.usd(w.feeCents) : '—'}</td><td class="right num"><strong>${fmt.usd(w.receiveCents)}</strong></td>
+                <td class="right num">${balanceUsd(w.amountCents, false, true)}</td><td class="right num small">${w.feeCents ? balanceUsd(w.feeCents, false, true) : '—'}</td><td class="right num"><strong>${balanceUsd(w.receiveCents, false, true)}</strong></td>
                 <td><input aria-label="Target available cash for withdrawal ${w.id}" data-review-cash type="number" min="0" step="0.01" placeholder="No change"></td>
                 <td><input aria-label="Target P&amp;L for withdrawal ${w.id}" data-review-pnl type="number" step="0.01" placeholder="No change"></td>
                 <td>${statusBadge(withdrawalStatus(w))}</td>
@@ -1081,9 +1123,9 @@ views.admin = async (main) => {
       }</div>
       <div class="card"><h2>Users &amp; balances</h2><p class="small muted">Cash changes are append-only ledger adjustments. Saving P&amp;L clears the review flag; cash and equity remain ledger/holding based.</p>
         <div class="table-wrap"><table><thead><tr><th>ID</th><th>Name</th><th>Email</th><th>Role</th><th class="right">Balance</th><th>Available Cash ($)</th><th>Manual P&amp;L ($)</th><th>Review</th><th>Joined</th><th>Status</th><th></th></tr></thead><tbody>${users.map(
-        (u) => html`<tr><td>${u.id}</td><td>${u.name}</td><td>${u.email}</td><td>${u.role}</td><td class="right num">${fmt.usd(u.balanceCents)}</td>
-          <td><div class="row"><input aria-label="Available cash for ${u.email}" data-cash="${u.id}" type="number" min="0" step="0.01" value="${(u.cashCents / 100).toFixed(2)}"><button class="small" data-save-cash="${u.id}">Save cash</button></div></td>
-          <td><div class="row"><input aria-label="Manual P&amp;L for ${u.email}" data-pnl="${u.id}" type="number" step="0.01" value="${(u.manualPnlCents / 100).toFixed(2)}"><button class="small" data-save-pnl="${u.id}">Save P&amp;L</button><button class="small" data-save-both="${u.id}">Save both</button></div></td>
+        (u) => html`<tr><td>${u.id}</td><td>${u.name}</td><td>${u.email}</td><td>${u.role}</td><td class="right num">${balanceUsd(u.balanceCents, false, true)}</td>
+          <td><div class="row"><input aria-label="Available cash for ${u.email}" data-cash="${u.id}" type="${state.hideBalances ? 'password' : 'number'}" min="0" step="0.01" value="${(u.cashCents / 100).toFixed(2)}"><button class="small" data-save-cash="${u.id}">Save cash</button></div></td>
+          <td><div class="row"><input aria-label="Manual P&amp;L for ${u.email}" data-pnl="${u.id}" type="${state.hideBalances ? 'password' : 'number'}" step="0.01" value="${(u.manualPnlCents / 100).toFixed(2)}"><button class="small" data-save-pnl="${u.id}">Save P&amp;L</button><button class="small" data-save-both="${u.id}">Save both</button></div></td>
           <td>${u.pnlReviewNeeded ? html`<span class="badge pending">Review needed</span><div class="small muted">${u.pnlReviewNote || ''}</div>` : html`<span class="small muted">Clear</span>`}</td>
           <td class="small muted">${fmt.date(u.createdAt)}</td><td>${badge(u.status)}</td>
           <td class="right">${u.id === state.user.id ? '' : html`<button class="small" data-user="${u.id}" data-to="${u.status === 'active' ? 'suspended' : 'active'}">${u.status === 'active' ? 'Suspend' : 'Reactivate'}</button>`}</td></tr>`
@@ -1191,6 +1233,7 @@ views.admin = async (main) => {
     $$('[data-close-ticket]', main).forEach((b) => (b.onclick = async () => {
       try { await api('PATCH', `/admin/support/${b.dataset.closeTicket}`, { status: 'closed' }); toast('Marked resolved'); load(); } catch (err) { toast(err.message, true); }
     }));
+    bindBalanceToggle(main, load);
   };
   await load();
   return {};
@@ -1235,7 +1278,6 @@ async function renderPublicPage(navKey, title, bodyFn) {
     return main;
   }
   document.getElementById('app').innerHTML = html`
-    <div class="banner">Demo mode: simulated funds and prices. No real money is moved.</div>
     <div class="lp">
       <header class="lp-nav">
         <a class="brand" href="#/">${LOGO}<span>Vision Trade</span></a>
@@ -1546,7 +1588,6 @@ async function renderLanding() {
   ];
 
   document.getElementById('app').innerHTML = html`
-    <div class="banner">Demo mode: simulated funds and prices. No real money is moved.</div>
     <div class="lp">
       <header class="lp-nav">
         <a class="brand" href="#/">${LOGO}<span>Vision Trade</span></a>
