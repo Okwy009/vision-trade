@@ -285,12 +285,13 @@ function apiRouter({ db, config, market, trading, wallet, autoInvest, invest, pa
       await db.all(
         `SELECT u.id, u.email, u.name, u.role, u.status, u.created_at,
            u.manual_pnl_cents, u.pnl_review_needed, u.pnl_review_note,
-           COALESCE((SELECT SUM(amount_cents) FROM ledger_entries l WHERE l.user_id = u.id),0) AS balance_cents
+           COALESCE((SELECT SUM(amount_cents) FROM ledger_entries l WHERE l.user_id = u.id),0) AS balance_cents,
+           COALESCE((SELECT SUM(amount_cents) FROM ledger_entries l WHERE l.user_id = u.id AND l.account = 'cash'),0) AS cash_cents
          FROM users u ORDER BY u.id DESC LIMIT 500`
       )
     ).map((u) => ({
       id: Number(u.id), email: u.email, name: u.name, role: u.role, status: u.status, createdAt: u.created_at,
-      balanceCents: Number(u.balance_cents), manualPnlCents: Number(u.manual_pnl_cents),
+      balanceCents: Number(u.balance_cents), cashCents: Number(u.cash_cents), manualPnlCents: Number(u.manual_pnl_cents),
       pnlReviewNeeded: Boolean(u.pnl_review_needed), pnlReviewNote: u.pnl_review_note,
     }));
     res.json({ users });
@@ -298,6 +299,16 @@ function apiRouter({ db, config, market, trading, wallet, autoInvest, invest, pa
 
   r.patch('/admin/users/:id/pnl', requireAdmin, route(async (req, res) => {
     res.json(await wallet.setManualPnl(req.user, v.id(req.params.id), req.body.pnlCents));
+  }));
+
+  r.patch('/admin/users/:id/cash', requireAdmin, route(async (req, res) => {
+    res.json(await wallet.setUserAvailableCash({
+      actorId: req.user.id,
+      userId: v.id(req.params.id),
+      targetCashCents: req.body.cashCents,
+      pnlCents: req.body.pnlCents,
+      note: req.body.note,
+    }));
   }));
 
   r.patch('/admin/users/:id', requireAdmin, route(async (req, res) => {

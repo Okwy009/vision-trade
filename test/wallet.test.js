@@ -2,6 +2,7 @@
 const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const { makeApp } = require('./helpers');
+const ledger = require('../src/lib/ledger');
 
 let ctx, server, base;
 before(async () => {
@@ -63,13 +64,51 @@ test('card deposit stays pending until admin approval; fee charged on top', asyn
 
   const admin = await adminClient();
   assert.equal((await admin('GET', '/admin/deposits?status=pending')).body.deposits[0].id, r.body.deposit.id);
-  const approved = await admin('POST', `/admin/deposits/${r.body.deposit.id}/review`, { decision: 'confirm', pnlCents: 2_500 });
+  const approved = await admin('POST', `/admin/deposits/${r.body.deposit.id}/review`, { decision: 'confirm', targetCashCents: 25_000, pnlCents: 2_500 });
   assert.equal(approved.body.deposit.status, 'succeeded');
-  assert.equal(await cash(api), 20_000);
+  assert.equal(await cash(api), 25_000);
   portfolio = (await api('GET', '/portfolio')).body;
   assert.equal(portfolio.totalPnlCents, 2_500);
-  assert.equal(portfolio.equityCents, 20_000);
+  assert.equal(portfolio.equityCents, 25_000);
   assert.equal(portfolio.pnlReviewNeeded, false);
+  const approvalAudit = await ctx.db.get("SELECT detail FROM audit_log WHERE action = 'deposit.confirm' AND target_id = ?", [r.body.deposit.id]);
+  assert.deepEqual(JSON.parse(approvalAudit.detail), {
+    note: null,
+    amountCents: 20_000,
+    pnlCents: 2_500,
+    targetCashCents: 25_000,
+    cashBeforeCents: 0,
+    cashAfterCents: 25_000,
+    pnlBeforeCents: 0,
+    pnlAfterCents: 2_500,
+  });
+});
+
+test('admin cash adjustment only debits available cash and preserves held funds', async () => {
+  const api = await newUser('cash-hold@example.com');
+  const admin = await adminClient();
+  const { id: userId } = await ctx.db.get('SELECT id FROM users WHERE email = ?', ['cash-hold@example.com']);
+  let r = await admin('PATCH', `/admin/users/${userId}/cash`, { cashCents: 10_000 });
+  assert.equal(r.status, 200);
+
+  await ctx.db.tx(async () => {
+    await ctx.db.lockUser(userId);
+    await ledger.hold(ctx.db, userId, 7_000, 'test_hold');
+  });
+  r = await admin('PATCH', `/admin/users/${userId}/cash`, { cashCents: 2_000 });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.cashCents, 2_000);
+  const balances = await ledger.balances(ctx.db, userId);
+  assert.deepEqual(balances, { cashCents: 2_000, heldCents: 7_000 });
+
+  await assert.rejects(
+    ctx.db.tx(async () => {
+      await ctx.db.lockUser(userId);
+      await ledger.debit(ctx.db, userId, 2_001, 'excessive_debit');
+    }),
+    (err) => err.status === 400 && err.code === 'INSUFFICIENT_FUNDS'
+  );
+  assert.deepEqual(await ledger.balances(ctx.db, userId), { cashCents: 2_000, heldCents: 7_000 });
 });
 
 test('bank transfer deposit waits for admin confirmation', async () => {
@@ -205,14 +244,20 @@ test('withdrawals: fee comes out of the amount, admin sees full payout details',
   assert.equal(item.payoutDetails.accountNumber, 'GB29NWBK60161331926819');
   assert.equal(item.newPayoutAccount, true);
 
-  r = await admin('POST', `/admin/withdrawals/${wid}/review`, { decision: 'approve', pnlCents: 5_600 });
+  r = await admin('POST', `/admin/withdrawals/${wid}/review`, { decision: 'approve', targetCashCents: 55_000, pnlCents: 5_600 });
   assert.equal(r.body.withdrawal.status, 'completed');
   let portfolio = (await api('GET', '/portfolio')).body;
   assert.equal(portfolio.totalPnlCents, 5_600);
   assert.equal(portfolio.pnlReviewNeeded, false); // explicit P&L save clears the flag despite another pending withdrawal
+  const approvalAudit = await ctx.db.get("SELECT detail FROM audit_log WHERE action = 'withdrawal.approve' AND target_id = ?", [wid]);
+  const approvalDetail = JSON.parse(approvalAudit.detail);
+  assert.equal(approvalDetail.cashBeforeCents, 60_000);
+  assert.equal(approvalDetail.cashAfterCents, 55_000);
+  assert.equal(approvalDetail.pnlBeforeCents, -1_234);
+  assert.equal(approvalDetail.pnlAfterCents, 5_600);
   const after = (await api('GET', '/wallet')).body;
   assert.equal(after.balances.heldCents, 10_000);
-  assert.equal(after.balances.cashCents, 60_000);
+  assert.equal(after.balances.cashCents, 55_000);
   const done = after.withdrawals.find((x) => x.id === wid);
   assert.equal(done.status, 'completed');
   assert.equal(done.receiveCents, 27_500);
@@ -222,7 +267,7 @@ test('withdrawals: fee comes out of the amount, admin sees full payout details',
   assert.equal(r.body.withdrawal.status, 'rejected');
   const released = (await api('GET', '/wallet')).body.balances;
   assert.equal(released.heldCents, 0);
-  assert.equal(released.cashCents, 70_000);
+  assert.equal(released.cashCents, 65_000);
   const rejectionAudit = await ctx.db.get("SELECT id FROM audit_log WHERE action = 'withdrawal.reject' AND target_id = ?", [secondId]);
   assert.ok(rejectionAudit);
 });

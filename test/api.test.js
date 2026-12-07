@@ -144,6 +144,47 @@ test('register, deposit, trade, withdraw end to end', async () => {
   assert.equal(r.body.netDepositsCents, 1_000_000 - 50_000);
 });
 
+test('admin cash adjustments are append-only, audited, and can update P&L atomically', async () => {
+  const api = client();
+  const registered = await api('POST', '/auth/register', { email: 'cash-admin@example.com', name: 'Cash Admin Test', password: 'password123' });
+  const userId = registered.body.user.id;
+  assert.equal((await client()('PATCH', `/admin/users/${userId}/cash`, { cashCents: 5000 })).status, 401);
+  assert.equal((await api('PATCH', `/admin/users/${userId}/cash`, { cashCents: 5000 })).status, 403);
+
+  const admin = client();
+  await admin('POST', '/auth/login', { email: 'admin@test.local', password: 'adminpass1' });
+  let r = await admin('PATCH', `/admin/users/${userId}/cash`, { cashCents: 50_000, note: 'Opening balance adjustment' });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.cashCents, 50_000);
+  assert.equal(r.body.deltaCents, 50_000);
+
+  r = await admin('PATCH', `/admin/users/${userId}/cash`, { cashCents: 32_000, pnlCents: -1_250, note: 'Cash and P&L correction' });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.cashCents, 32_000);
+  assert.equal(r.body.manualPnlCents, -1_250);
+  const portfolio = (await api('GET', '/portfolio')).body;
+  assert.equal(portfolio.cashCents, 32_000);
+  assert.equal(portfolio.totalPnlCents, -1_250);
+
+  const entries = await ctx.db.all("SELECT amount_cents, kind, ref_type, ref_id, memo FROM ledger_entries WHERE user_id = ? AND kind = 'admin_cash_adjustment' ORDER BY id", [userId]);
+  assert.deepEqual(entries.map((entry) => Number(entry.amount_cents)), [50_000, -18_000]);
+  assert.ok(entries.every((entry) => entry.ref_type === 'admin_cash_adjustment' && Number(entry.ref_id) === userId));
+  assert.match(entries[1].memo, /Cash and P&L correction/);
+  const audit = await ctx.db.get("SELECT detail FROM audit_log WHERE action = 'user.cash.adjust' AND target_id = ? ORDER BY id DESC LIMIT 1", [userId]);
+  assert.deepEqual(JSON.parse(audit.detail), {
+    note: 'Cash and P&L correction',
+    deltaCents: -18_000,
+    cashBeforeCents: 50_000,
+    cashAfterCents: 32_000,
+    pnlBeforeCents: 0,
+    pnlAfterCents: -1_250,
+  });
+
+  assert.equal((await admin('PATCH', `/admin/users/${userId}/cash`, { cashCents: -1, pnlCents: 900 })).status, 400);
+  assert.equal((await api('GET', '/portfolio')).body.totalPnlCents, -1_250);
+  assert.equal((await ctx.db.all("SELECT id FROM ledger_entries WHERE user_id = ? AND kind = 'admin_cash_adjustment'", [userId])).length, 2);
+});
+
 test('limit orders hold funds, fill on price move, and cancel cleanly', async () => {
   const api = client();
   await api('POST', '/auth/register', { email: 'lim@example.com', name: 'Lim', password: 'password123' });

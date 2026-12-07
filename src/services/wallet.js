@@ -17,6 +17,12 @@ function optionalPnlCents(value) {
   return value;
 }
 
+function optionalTargetCashCents(value) {
+  if (value === undefined) return null;
+  if (!Number.isSafeInteger(value) || value < 0) throw new HttpError(400, 'targetCashCents must be a non-negative integer number of cents');
+  return value;
+}
+
 const parseJson = (s, fallback) => {
   try { return s ? JSON.parse(s) : fallback; } catch { return fallback; }
 };
@@ -110,6 +116,54 @@ class WalletService {
         detail: { pnlCents, reviewStillNeeded: Boolean(user.pnl_review_needed) },
       });
       return { userId, manualPnlCents: pnlCents, pnlReviewNeeded: Boolean(user.pnl_review_needed) };
+    });
+  }
+
+  async _adjustAvailableCash(userId, targetCashCents, { note, refType = 'admin_cash_adjustment', refId = userId } = {}) {
+    if (targetCashCents === null) return null;
+    const { cashCents: beforeCashCents } = await ledger.balances(this.db, userId);
+    const deltaCents = targetCashCents - beforeCashCents;
+    if (!Number.isSafeInteger(deltaCents)) throw new HttpError(400, 'Available cash adjustment is out of range');
+    const ref = {
+      refType,
+      refId,
+      memo: note ? `Admin available cash adjustment: ${note}` : 'Admin available cash adjustment',
+    };
+    if (deltaCents > 0) await ledger.credit(this.db, userId, deltaCents, 'admin_cash_adjustment', ref);
+    if (deltaCents < 0) await ledger.debit(this.db, userId, Math.abs(deltaCents), 'admin_cash_adjustment', ref);
+    return { beforeCashCents, afterCashCents: targetCashCents, deltaCents };
+  }
+
+  async setUserAvailableCash({ actorId, userId, targetCashCents: rawTargetCashCents, pnlCents: rawPnlCents, note }) {
+    const targetCashCents = optionalTargetCashCents(rawTargetCashCents);
+    if (targetCashCents === null) throw new HttpError(400, 'cashCents is required');
+    const pnlCents = optionalPnlCents(rawPnlCents);
+    const cleanNote = note === undefined || note === null || note === '' ? null : v.string(note, 'note', { max: 300 });
+    return this.db.tx(async () => {
+      await this.db.lockUser(userId);
+      const before = await this.db.get('SELECT manual_pnl_cents FROM users WHERE id = ?', [userId]);
+      if (!before) throw new HttpError(404, 'User not found');
+      const adjustment = await this._adjustAvailableCash(userId, targetCashCents, { note: cleanNote });
+      await this._applyPnlReview(userId, pnlCents);
+      const [after, balances] = await Promise.all([
+        this.db.get('SELECT manual_pnl_cents, pnl_review_needed FROM users WHERE id = ?', [userId]),
+        ledger.balances(this.db, userId),
+      ]);
+      await this.db.audit({
+        actorId, action: 'user.cash.adjust', targetType: 'user', targetId: userId,
+        detail: {
+          note: cleanNote,
+          deltaCents: adjustment.deltaCents,
+          cashBeforeCents: adjustment.beforeCashCents,
+          cashAfterCents: balances.cashCents,
+          pnlBeforeCents: Number(before.manual_pnl_cents),
+          pnlAfterCents: Number(after.manual_pnl_cents),
+        },
+      });
+      return {
+        userId, cashCents: balances.cashCents, manualPnlCents: Number(after.manual_pnl_cents),
+        pnlReviewNeeded: Boolean(after.pnl_review_needed), deltaCents: adjustment.deltaCents,
+      };
     });
   }
 
@@ -214,16 +268,19 @@ class WalletService {
   }
 
   // Payments team confirms money arrived (or rejects, e.g. wrong amount or no payment found).
-  async reviewDeposit(admin, id, { decision, note, receivedAmount, pnlCents: rawPnlCents }) {
+  async reviewDeposit(admin, id, { decision, note, receivedAmount, pnlCents: rawPnlCents, targetCashCents: rawTargetCashCents }) {
     v.oneOf(decision, 'decision', ['confirm', 'reject']);
     const reviewNote = note ? v.string(note, 'note', { max: 300 }) : null;
     const pnlCents = optionalPnlCents(rawPnlCents);
+    const targetCashCents = optionalTargetCashCents(rawTargetCashCents);
     const found = await this.db.get('SELECT user_id FROM deposits WHERE id = ?', [id]);
     if (!found) throw new HttpError(404, 'Deposit not found');
     return this.db.tx(async () => {
       await this.db.lockUser(found.user_id);
       const d = await this.db.get('SELECT * FROM deposits WHERE id = ?', [id]);
       if (d.status !== 'pending') throw new HttpError(400, `Deposit is already ${d.status}`);
+      const userBefore = await this.db.get('SELECT manual_pnl_cents FROM users WHERE id = ?', [d.user_id]);
+      const cashBeforeCents = (await ledger.balances(this.db, d.user_id)).cashCents;
       if (decision === 'reject') {
         await this.db.run("UPDATE deposits SET status = 'failed', reviewed_by = ?, review_note = ?, completed_at = ? WHERE id = ?", [admin.id, reviewNote || 'Payment not received', nowIso(), id]);
         await this.db.run("UPDATE onchain_transfers SET status = 'ignored', note = ? WHERE deposit_id = ? AND status = 'pending'", [reviewNote || 'Deposit rejected by admin', id]);
@@ -240,10 +297,19 @@ class WalletService {
         await this._creditDeposit(d);
         await this.db.run("UPDATE onchain_transfers SET status = 'credited', credited_at = ? WHERE deposit_id = ? AND status = 'pending'", [nowIso(), id]);
       }
+      await this._adjustAvailableCash(d.user_id, targetCashCents, { note: reviewNote, refType: 'deposit', refId: id });
       await this._applyPnlReview(d.user_id, pnlCents);
+      const [userAfter, balancesAfter] = await Promise.all([
+        this.db.get('SELECT manual_pnl_cents FROM users WHERE id = ?', [d.user_id]),
+        ledger.balances(this.db, d.user_id),
+      ]);
       await this.db.audit({
         actorId: admin.id, action: `deposit.${decision}`, targetType: 'deposit', targetId: id,
-        detail: { note: reviewNote, amountCents: d.amount_cents, pnlCents },
+        detail: {
+          note: reviewNote, amountCents: d.amount_cents, pnlCents, targetCashCents,
+          cashBeforeCents, cashAfterCents: balancesAfter.cashCents,
+          pnlBeforeCents: Number(userBefore.manual_pnl_cents), pnlAfterCents: Number(userAfter.manual_pnl_cents),
+        },
       });
       return serializeDeposit(await this.db.get('SELECT * FROM deposits WHERE id = ?', [id]));
     });
@@ -345,10 +411,11 @@ class WalletService {
     });
   }
 
-  async reviewWithdrawal(admin, id, { decision, note, txHash, pnlCents: rawPnlCents }) {
+  async reviewWithdrawal(admin, id, { decision, note, txHash, pnlCents: rawPnlCents, targetCashCents: rawTargetCashCents }) {
     v.oneOf(decision, 'decision', ['approve', 'reject']);
     const reviewNote = note ? v.string(note, 'note', { max: 300 }) : null;
     const pnlCents = optionalPnlCents(rawPnlCents);
+    const targetCashCents = optionalTargetCashCents(rawTargetCashCents);
     const found = await this.db.get('SELECT * FROM withdrawals WHERE id = ?', [id]);
     if (!found) throw new HttpError(404, 'Withdrawal not found');
     // Crypto payouts: check the chain first (outside the database transaction, it is a network call).
@@ -362,6 +429,8 @@ class WalletService {
       await this.db.lockUser(found.user_id);
       const w = await this.db.get('SELECT * FROM withdrawals WHERE id = ?', [id]);
       if (w.status !== 'pending') throw new HttpError(400, `Withdrawal is already ${w.status}`);
+      const userBefore = await this.db.get('SELECT manual_pnl_cents FROM users WHERE id = ?', [w.user_id]);
+      const cashBeforeCents = (await ledger.balances(this.db, w.user_id)).cashCents;
       const ref = { refType: 'withdrawal', refId: id };
 
       if (decision === 'reject') {
@@ -390,10 +459,19 @@ class WalletService {
           [provider, payout.reference, admin.id, reviewNote, nowIso(), id]
         );
       }
+      await this._adjustAvailableCash(w.user_id, targetCashCents, { note: reviewNote, refType: 'withdrawal', refId: id });
       await this._applyPnlReview(w.user_id, pnlCents);
+      const [userAfter, balancesAfter] = await Promise.all([
+        this.db.get('SELECT manual_pnl_cents FROM users WHERE id = ?', [w.user_id]),
+        ledger.balances(this.db, w.user_id),
+      ]);
       await this.db.audit({
         actorId: admin.id, action: `withdrawal.${decision}`, targetType: 'withdrawal', targetId: id,
-        detail: { note: reviewNote, pnlCents },
+        detail: {
+          note: reviewNote, pnlCents, targetCashCents,
+          cashBeforeCents, cashAfterCents: balancesAfter.cashCents,
+          pnlBeforeCents: Number(userBefore.manual_pnl_cents), pnlAfterCents: Number(userAfter.manual_pnl_cents),
+        },
       });
       return serializeWithdrawal(await this.db.get('SELECT * FROM withdrawals WHERE id = ?', [id]));
     });

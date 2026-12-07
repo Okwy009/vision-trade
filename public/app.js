@@ -190,7 +190,7 @@ views.dashboard = async (main) => {
         <div class="card stat"><div class="label">Invested</div><div class="value num">${fmt.usd(p.investedCents + p.plansCents)}</div>
           <div class="small muted">${fmt.usd(p.plansCents)} in portfolios · <a href="#/portfolios">${p.tier.name} tier</a></div></div>
         <div class="card stat"><div class="label">All-time P&amp;L</div><div class="value num ${fmt.cls(p.totalPnlCents)}">${fmt.signedUsd(p.totalPnlCents)}</div>
-          <div class="small muted">Admin-maintained value · ${fmt.usd(p.netDepositsCents)} net deposits</div></div>
+          <div class="small muted">${fmt.usd(p.netDepositsCents)} net deposits</div></div>
       </div>
       <div class="card">
         <h2>Holdings</h2>
@@ -1055,8 +1055,10 @@ views.admin = async (main) => {
       <div class="card"><div class="row"><h2>Deposits to confirm</h2>${pendingDeps.length ? html`<span class="badge pending">${pendingDeps.length} waiting</span>` : ''}</div>
         <p class="small muted">All deposits remain processing until approved. Verify payment/provider status and amount before crediting the ledger.</p>${
         pendingDeps.length
-          ? html`<div class="table-wrap"><table><thead><tr><th>Reference</th><th>User</th><th>Method</th><th>Provider</th><th class="right">Expected</th><th>Created</th><th>User says</th><th></th></tr></thead><tbody>${pendingDeps.map(
+          ? html`<div class="table-wrap"><table><thead><tr><th>Reference</th><th>User</th><th>Method</th><th>Provider</th><th>Target cash ($)</th><th>Target P&amp;L ($)</th><th class="right">Expected</th><th>Created</th><th>User says</th><th></th></tr></thead><tbody>${pendingDeps.map(
               (d) => html`<tr><td class="num">${d.reference}</td><td>${d.email}</td><td>${METHOD_SHORT[d.method] || d.method}${d.fromBank ? html`<div class="small muted">From ${d.fromBank}${d.fromCountry ? ` (${d.fromCountry === 'GB' ? 'UK' : d.fromCountry})` : ''}</div>` : ''}</td><td>${d.providerStatus}</td>
+                <td><input aria-label="Target available cash for deposit ${d.id}" data-review-cash type="number" min="0" step="0.01" placeholder="No change"></td>
+                <td><input aria-label="Target P&amp;L for deposit ${d.id}" data-review-pnl type="number" step="0.01" placeholder="No change"></td>
                 <td class="right num">${fmt.usd(d.amountCents)}</td><td class="small muted">${fmt.date(d.createdAt)}</td>
                 <td>${d.sentAt ? html`<span class="badge pending">Sent ${fmt.date(d.sentAt)}</span>` : html`<span class="small muted">Not sent yet</span>`}</td>
                 <td class="right"><button class="small buy" data-confirm-dep="${d.id}" data-amount="${d.amountCents / 100}">Approve &amp; credit</button> <button class="small" data-reject-dep="${d.id}">Reject</button></td></tr>`
@@ -1065,41 +1067,49 @@ views.admin = async (main) => {
       }</div>
       <div class="card"><h2>Withdrawal requests</h2>${
         withdrawals.length
-          ? html`<div class="table-wrap"><table><thead><tr><th>Reference</th><th>User</th><th>Tier</th><th>Method</th><th class="right">Amount</th><th class="right">Fee</th><th class="right">Pay out</th><th>Status</th><th></th></tr></thead><tbody>${withdrawals.map(
+          ? html`<div class="table-wrap"><table><thead><tr><th>Reference</th><th>User</th><th>Tier</th><th>Method</th><th class="right">Amount</th><th class="right">Fee</th><th class="right">Pay out</th><th>Target cash ($)</th><th>Target P&amp;L ($)</th><th>Status</th><th></th></tr></thead><tbody>${withdrawals.map(
               (w) => html`<tr><td class="num small">${w.reference}<div class="muted">${fmt.date(w.createdAt)}</div></td><td>${w.email}</td><td>${w.tier ? tierBadge(w.tier) : ''}</td>
                 <td>${METHOD_SHORT[w.method] || w.method}${w.status === 'pending' && w.newPayoutAccount ? html` <span class="badge pending" title="Payout account added less than 48 hours before this request">New account</span>` : ''}
                   <details class="pd"><summary class="small">${w.destination}</summary><div class="kv">${detailRows(w.payoutDetails)}</div></details></td>
                 <td class="right num">${fmt.usd(w.amountCents)}</td><td class="right num small">${w.feeCents ? fmt.usd(w.feeCents) : '—'}</td><td class="right num"><strong>${fmt.usd(w.receiveCents)}</strong></td>
+                <td><input aria-label="Target available cash for withdrawal ${w.id}" data-review-cash type="number" min="0" step="0.01" placeholder="No change"></td>
+                <td><input aria-label="Target P&amp;L for withdrawal ${w.id}" data-review-pnl type="number" step="0.01" placeholder="No change"></td>
                 <td>${statusBadge(withdrawalStatus(w))}</td>
                 <td class="right">${w.status === 'pending' ? html`<button class="small buy" data-approve="${w.id}">Approve &amp; pay</button> <button class="small" data-reject="${w.id}">Reject</button>` : html`<span class="small muted">${w.reviewNote || ''}</span>`}</td></tr>`
             )}</tbody></table></div>`
           : html`<div class="empty">No withdrawal requests.</div>`
       }</div>
-      <div class="card"><h2>Users &amp; manual P&amp;L</h2><p class="small muted">Saving P&amp;L updates the displayed value and clears the review flag; cash and equity remain ledger/holding based.</p>
-        <div class="table-wrap"><table><thead><tr><th>ID</th><th>Name</th><th>Email</th><th>Role</th><th class="right">Balance</th><th class="right">Manual P&amp;L (USD)</th><th>Review</th><th>Joined</th><th>Status</th><th></th></tr></thead><tbody>${users.map(
+      <div class="card"><h2>Users &amp; balances</h2><p class="small muted">Cash changes are append-only ledger adjustments. Saving P&amp;L clears the review flag; cash and equity remain ledger/holding based.</p>
+        <div class="table-wrap"><table><thead><tr><th>ID</th><th>Name</th><th>Email</th><th>Role</th><th class="right">Balance</th><th>Available Cash ($)</th><th>Manual P&amp;L ($)</th><th>Review</th><th>Joined</th><th>Status</th><th></th></tr></thead><tbody>${users.map(
         (u) => html`<tr><td>${u.id}</td><td>${u.name}</td><td>${u.email}</td><td>${u.role}</td><td class="right num">${fmt.usd(u.balanceCents)}</td>
-          <td><div class="row"><input aria-label="Manual P&amp;L for ${u.email}" data-pnl="${u.id}" type="number" step="0.01" value="${(u.manualPnlCents / 100).toFixed(2)}"><button class="small" data-save-pnl="${u.id}">Save</button></div></td>
+          <td><div class="row"><input aria-label="Available cash for ${u.email}" data-cash="${u.id}" type="number" min="0" step="0.01" value="${(u.cashCents / 100).toFixed(2)}"><button class="small" data-save-cash="${u.id}">Save cash</button></div></td>
+          <td><div class="row"><input aria-label="Manual P&amp;L for ${u.email}" data-pnl="${u.id}" type="number" step="0.01" value="${(u.manualPnlCents / 100).toFixed(2)}"><button class="small" data-save-pnl="${u.id}">Save P&amp;L</button><button class="small" data-save-both="${u.id}">Save both</button></div></td>
           <td>${u.pnlReviewNeeded ? html`<span class="badge pending">Review needed</span><div class="small muted">${u.pnlReviewNote || ''}</div>` : html`<span class="small muted">Clear</span>`}</td>
           <td class="small muted">${fmt.date(u.createdAt)}</td><td>${badge(u.status)}</td>
           <td class="right">${u.id === state.user.id ? '' : html`<button class="small" data-user="${u.id}" data-to="${u.status === 'active' ? 'suspended' : 'active'}">${u.status === 'active' ? 'Suspend' : 'Reactivate'}</button>`}</td></tr>`
       )}</tbody></table></div></div>`.s;
 
-    const optionalPnl = () => {
-      const value = prompt('Optional manual total P&L in USD (leave blank to keep the current value):', '');
-      if (value === null) return null;
-      if (!value.trim()) return {};
-      if (!/^-?\d+(?:\.\d{1,2})?$/.test(value.trim())) throw new Error('Enter a P&L amount with up to two decimal places');
-      const pnlCents = Math.round(Number(value) * 100);
-      if (!Number.isSafeInteger(pnlCents)) throw new Error('P&L amount is out of range');
-      return { pnlCents };
+    const usdToCents = (raw, label, signed = false) => {
+      const value = raw.trim();
+      const pattern = signed ? /^-?\d+(?:\.\d{1,2})?$/ : /^\d+(?:\.\d{1,2})?$/;
+      if (!pattern.test(value)) throw new Error(`Enter a valid ${label} in USD with up to two decimal places`);
+      const cents = Math.round(Number(value) * 100);
+      if (!Number.isSafeInteger(cents)) throw new Error(`${label} is out of range`);
+      return cents;
     };
-    const review = async (id, decision) => {
+    const reviewTargets = (row) => {
+      const cashValue = $('[data-review-cash]', row).value.trim();
+      const pnlValue = $('[data-review-pnl]', row).value.trim();
+      return {
+        ...(cashValue ? { targetCashCents: usdToCents(cashValue, 'available cash') } : {}),
+        ...(pnlValue ? { pnlCents: usdToCents(pnlValue, 'P&L', true) } : {}),
+      };
+    };
+    const review = async (id, decision, row) => {
       const note = decision === 'reject' ? prompt('Reason for rejection (shown to the user):') : null;
       if (decision === 'reject' && note === null) return;
       try {
-        const pnl = optionalPnl();
-        if (pnl === null) return;
-        await api('POST', `/admin/withdrawals/${id}/review`, { decision, note: note || undefined, pnlCents: pnl.pnlCents });
+        await api('POST', `/admin/withdrawals/${id}/review`, { decision, note: note || undefined, ...reviewTargets(row) });
         toast(`Withdrawal ${decision === 'approve' ? 'approved' : 'rejected'}`); load();
       } catch (err) { toast(err.message, true); }
     };
@@ -1110,14 +1120,12 @@ views.admin = async (main) => {
         const txHash = prompt(`Send ${(w.receiveCents / 100).toFixed(2)} ${onchain.config ? onchain.config.token.symbol : 'USDC'} from the company wallet to:\n${to}\n\nThen paste the transaction hash (0x…) here. We'll check it on the network before marking this paid.`);
         if (!txHash) return;
         try {
-          const pnl = optionalPnl();
-          if (pnl === null) return;
-          await api('POST', `/admin/withdrawals/${w.id}/review`, { decision: 'approve', txHash: txHash.trim(), pnlCents: pnl.pnlCents });
+          await api('POST', `/admin/withdrawals/${w.id}/review`, { decision: 'approve', txHash: txHash.trim(), ...reviewTargets(b.closest('tr')) });
           toast('Payment verified on-chain; withdrawal completed'); load();
         } catch (err) { toast(err.message, true); }
         return;
       }
-      if (confirm('Approve and send this payout? Check the payout details first.')) review(b.dataset.approve, 'approve');
+      if (confirm('Approve and send this payout? Check the payout details first.')) review(b.dataset.approve, 'approve', b.closest('tr'));
     }));
     $$('[data-assign]', main).forEach((b) => (b.onclick = async () => {
       const email = prompt('Credit this deposit to which user? Enter their email:');
@@ -1130,34 +1138,53 @@ views.admin = async (main) => {
       try { await api('POST', `/admin/onchain/${b.dataset.ignore}/resolve`, { ignore: true, note }); toast('Transfer ignored'); load(); } catch (err) { toast(err.message, true); }
     }));
     $$('[data-copy]', main).forEach((b) => (b.onclick = async () => { try { await navigator.clipboard.writeText(b.dataset.copy); toast('Copied'); } catch { toast('Copy failed', true); } }));
-    const reviewDep = async (id, body, msg) => {
+    const reviewDep = async (id, body, msg, row) => {
       try {
-        const pnl = optionalPnl();
-        if (pnl === null) return;
-        await api('POST', `/admin/deposits/${id}/review`, { ...body, pnlCents: pnl.pnlCents });
+        await api('POST', `/admin/deposits/${id}/review`, { ...body, ...reviewTargets(row) });
         toast(msg); load();
       } catch (err) { toast(err.message, true); }
     };
     $$('[data-confirm-dep]', main).forEach((b) => (b.onclick = () => {
       const got = prompt('Amount actually received (USD):', b.dataset.amount);
       if (got === null) return;
-      reviewDep(b.dataset.confirmDep, { decision: 'confirm', receivedAmount: got }, 'Deposit approved and credited');
+      reviewDep(b.dataset.confirmDep, { decision: 'confirm', receivedAmount: got }, 'Deposit approved and credited', b.closest('tr'));
     }));
     $$('[data-reject-dep]', main).forEach((b) => (b.onclick = () => {
       const note = prompt('Reason (shown to the user):', 'Payment not received');
       if (note === null) return;
-      reviewDep(b.dataset.rejectDep, { decision: 'reject', note: note || undefined }, 'Deposit rejected');
+      reviewDep(b.dataset.rejectDep, { decision: 'reject', note: note || undefined }, 'Deposit rejected', b.closest('tr'));
+    }));
+    $$('[data-save-cash]', main).forEach((b) => (b.onclick = async () => {
+      const input = $(`[data-cash="${CSS.escape(b.dataset.saveCash)}"]`, main);
+      const note = prompt('Reason for available cash adjustment (optional):', '');
+      if (note === null) return;
+      try {
+        const cashCents = usdToCents(input.value, 'available cash');
+        await api('PATCH', `/admin/users/${b.dataset.saveCash}/cash`, { cashCents, note: note || undefined });
+        toast('Available cash updated'); load();
+      } catch (err) { toast(err.message, true); }
     }));
     $$('[data-save-pnl]', main).forEach((b) => (b.onclick = async () => {
       const input = $(`[data-pnl="${CSS.escape(b.dataset.savePnl)}"]`, main);
-      const pnlCents = Math.round(Number(input.value) * 100);
-      if (!/^-?\d+(?:\.\d{1,2})?$/.test(input.value.trim()) || !Number.isSafeInteger(pnlCents)) { toast('Enter a valid P&L amount in USD with up to two decimal places', true); return; }
       try {
+        const pnlCents = usdToCents(input.value, 'P&L', true);
         await api('PATCH', `/admin/users/${b.dataset.savePnl}/pnl`, { pnlCents });
         toast('Manual P&L saved'); load();
       } catch (err) { toast(err.message, true); }
     }));
-    $$('[data-reject]', main).forEach((b) => (b.onclick = () => review(b.dataset.reject, 'reject')));
+    $$('[data-save-both]', main).forEach((b) => (b.onclick = async () => {
+      const cashInput = $(`[data-cash="${CSS.escape(b.dataset.saveBoth)}"]`, main);
+      const pnlInput = $(`[data-pnl="${CSS.escape(b.dataset.saveBoth)}"]`, main);
+      const note = prompt('Reason for balance adjustment (optional):', '');
+      if (note === null) return;
+      try {
+        const cashCents = usdToCents(cashInput.value, 'available cash');
+        const pnlCents = usdToCents(pnlInput.value, 'P&L', true);
+        await api('PATCH', `/admin/users/${b.dataset.saveBoth}/cash`, { cashCents, pnlCents, note: note || undefined });
+        toast('Available cash and Manual P&L updated'); load();
+      } catch (err) { toast(err.message, true); }
+    }));
+    $$('[data-reject]', main).forEach((b) => (b.onclick = () => review(b.dataset.reject, 'reject', b.closest('tr'))));
     $$('[data-user]', main).forEach((b) => (b.onclick = async () => {
       try { await api('PATCH', `/admin/users/${b.dataset.user}`, { status: b.dataset.to }); load(); } catch (err) { toast(err.message, true); }
     }));
