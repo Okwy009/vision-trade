@@ -2,7 +2,8 @@
 const crypto = require('node:crypto');
 
 /**
- * Simulated payments: deposits succeed immediately, payouts succeed when an admin approves them.
+ * Simulated payments never collect money: deposits wait for admin approval, and payouts
+ * succeed only when an admin approves them.
  *
  * Payments provider interface:
  *   name
@@ -18,7 +19,7 @@ class SimulatedPayments {
   }
 
   createDeposit() {
-    return { status: 'succeeded', reference: `SIMDEP-${crypto.randomUUID()}` };
+    return { status: 'pending', reference: `SIMDEP-${crypto.randomUUID()}` };
   }
 
   verifyWebhook() {

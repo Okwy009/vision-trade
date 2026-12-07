@@ -221,12 +221,37 @@ function apiRouter({ db, config, market, trading, wallet, autoInvest, invest, pa
   // ---------- Admin ----------
   const count = async (sql, params = []) => Number((await db.get(sql, params)).n);
 
+  r.get('/admin/reviews', requireAdmin, route(async (_req, res) => {
+    const [deposits, withdrawals, users] = await Promise.all([
+      wallet.listAllDeposits('pending'),
+      wallet.listAllWithdrawals('pending'),
+      db.all(
+        `SELECT id, email, name, manual_pnl_cents, pnl_review_note
+         FROM users WHERE pnl_review_needed = 1 ORDER BY id DESC LIMIT 500`
+      ),
+    ]);
+    res.json({
+      counts: {
+        deposits: await count("SELECT COUNT(*) AS n FROM deposits WHERE status = 'pending'"),
+        withdrawals: await count("SELECT COUNT(*) AS n FROM withdrawals WHERE status = 'pending'"),
+        pnlUsers: await count('SELECT COUNT(*) AS n FROM users WHERE pnl_review_needed = 1'),
+      },
+      deposits,
+      withdrawals,
+      users: users.map((u) => ({
+        id: Number(u.id), email: u.email, name: u.name,
+        manualPnlCents: Number(u.manual_pnl_cents), pnlReviewNote: u.pnl_review_note,
+      })),
+    });
+  }));
+
   r.get('/admin/overview', requireAdmin, route(async (_req, res) => {
     const today = `${nowIso().slice(0, 10)}T00:00:00.000Z`;
     res.json({
       users: await count('SELECT COUNT(*) AS n FROM users'),
       pendingWithdrawals: await count("SELECT COUNT(*) AS n FROM withdrawals WHERE status = 'pending'"),
-      pendingDeposits: await count("SELECT COUNT(*) AS n FROM deposits WHERE status = 'pending' AND provider = 'manual'"),
+      pendingDeposits: await count("SELECT COUNT(*) AS n FROM deposits WHERE status = 'pending'"),
+      pnlReviewUsers: await count('SELECT COUNT(*) AS n FROM users WHERE pnl_review_needed = 1'),
       pendingWithdrawalCents: await count("SELECT COALESCE(SUM(amount_cents),0) AS n FROM withdrawals WHERE status = 'pending'"),
       totalDepositsCents: await count("SELECT COALESCE(SUM(amount_cents),0) AS n FROM deposits WHERE status = 'succeeded'"),
       totalCashCents: await count('SELECT COALESCE(SUM(amount_cents),0) AS n FROM ledger_entries'),
@@ -259,11 +284,20 @@ function apiRouter({ db, config, market, trading, wallet, autoInvest, invest, pa
     const users = (
       await db.all(
         `SELECT u.id, u.email, u.name, u.role, u.status, u.created_at,
+           u.manual_pnl_cents, u.pnl_review_needed, u.pnl_review_note,
            COALESCE((SELECT SUM(amount_cents) FROM ledger_entries l WHERE l.user_id = u.id),0) AS balance_cents
          FROM users u ORDER BY u.id DESC LIMIT 500`
       )
-    ).map((u) => ({ id: Number(u.id), email: u.email, name: u.name, role: u.role, status: u.status, createdAt: u.created_at, balanceCents: Number(u.balance_cents) }));
+    ).map((u) => ({
+      id: Number(u.id), email: u.email, name: u.name, role: u.role, status: u.status, createdAt: u.created_at,
+      balanceCents: Number(u.balance_cents), manualPnlCents: Number(u.manual_pnl_cents),
+      pnlReviewNeeded: Boolean(u.pnl_review_needed), pnlReviewNote: u.pnl_review_note,
+    }));
     res.json({ users });
+  }));
+
+  r.patch('/admin/users/:id/pnl', requireAdmin, route(async (req, res) => {
+    res.json(await wallet.setManualPnl(req.user, v.id(req.params.id), req.body.pnlCents));
   }));
 
   r.patch('/admin/users/:id', requireAdmin, route(async (req, res) => {
@@ -309,9 +343,7 @@ function apiRouter({ db, config, market, trading, wallet, autoInvest, invest, pa
 
   r.get('/admin/deposits', requireAdmin, route(async (req, res) => {
     const status = ['pending', 'succeeded', 'failed'].includes(req.query.status) ? req.query.status : undefined;
-    let list = await wallet.listAllDeposits(status);
-    // Pending queue: only manual deposits need a person; ones the user marked as sent come first.
-    if (status === 'pending') list = list.filter((d) => d.method !== 'card').sort((a, b) => (!!b.sentAt - !!a.sentAt) || a.id - b.id);
+    const list = await wallet.listAllDeposits(status);
     res.json({ deposits: list });
   }));
 

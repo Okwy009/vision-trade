@@ -239,6 +239,7 @@ class TradingService {
 
   async portfolio(userId) {
     const { cashCents, heldCents } = await ledger.balances(this.db, userId);
+    const user = await this.db.get('SELECT manual_pnl_cents, pnl_review_needed, pnl_review_note FROM users WHERE id = ?', [userId]);
     const positions = (await this.db.all('SELECT * FROM positions WHERE user_id = ? AND (qty_units > 0 OR realized_pnl_cents != 0) ORDER BY symbol', [userId])).map((p) => {
       const inst = getInstrument(p.symbol);
       const quote = this.market.getQuote(p.symbol);
@@ -282,7 +283,9 @@ class TradingService {
       tier: publicTier(await tierForUser(this.db, userId)),
       equityCents,
       netDepositsCents,
-      totalPnlCents: equityCents - netDepositsCents,
+      totalPnlCents: Number(user.manual_pnl_cents),
+      pnlReviewNeeded: Boolean(user.pnl_review_needed),
+      pnlReviewNote: user.pnl_review_note,
       positions,
     };
   }

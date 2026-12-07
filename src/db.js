@@ -30,6 +30,9 @@ CREATE TABLE IF NOT EXISTS users (
   role          TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('user','admin')),
   status        TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','suspended')),
   supabase_id   TEXT UNIQUE,
+  manual_pnl_cents ${INT} NOT NULL DEFAULT 0,
+  pnl_review_needed ${INT} NOT NULL DEFAULT 0,
+  pnl_review_note TEXT,
   created_at    TEXT NOT NULL DEFAULT (${NOW})
 );
 
@@ -87,6 +90,7 @@ CREATE TABLE IF NOT EXISTS deposits (
   user_id      ${INT} NOT NULL REFERENCES users(id),
   amount_cents ${INT} NOT NULL CHECK (amount_cents > 0),
   status       TEXT NOT NULL CHECK (status IN ('pending','succeeded','failed')),
+  provider_status TEXT NOT NULL DEFAULT 'pending',
   provider     TEXT NOT NULL,
   provider_ref TEXT NOT NULL UNIQUE,
   created_at   TEXT NOT NULL DEFAULT (${NOW}),
@@ -231,6 +235,10 @@ CREATE TABLE IF NOT EXISTS audit_log (
 function addedColumns(dialect) {
   const INT = dialect === 'pg' ? 'BIGINT' : 'INTEGER';
   return [
+    ['users', 'manual_pnl_cents', `${INT} NOT NULL DEFAULT 0`],
+    ['users', 'pnl_review_needed', `${INT} NOT NULL DEFAULT 0`],
+    ['users', 'pnl_review_note', 'TEXT'],
+    ['deposits', 'provider_status', "TEXT NOT NULL DEFAULT 'pending'"],
     ['deposits', 'method', 'TEXT'],
     ['deposits', 'fee_cents', `${INT} NOT NULL DEFAULT 0`],
     ['deposits', 'reference', 'TEXT'],
@@ -248,6 +256,7 @@ const POST_MIGRATION_SQL = `
 CREATE UNIQUE INDEX IF NOT EXISTS ix_deposits_reference ON deposits(reference);
 CREATE UNIQUE INDEX IF NOT EXISTS ix_withdrawals_reference ON withdrawals(reference);
 CREATE INDEX IF NOT EXISTS ix_deposits_status ON deposits(status);
+UPDATE deposits SET provider_status = status WHERE status != 'pending' AND provider_status = 'pending';
 `;
 
 const TABLES = ['users', 'ledger_entries', 'positions', 'orders', 'deposits', 'withdrawals', 'payout_methods', 'crypto_wallets', 'onchain_transfers', 'app_state', 'invest_plans', 'investments', 'investment_holdings', 'support_tickets', 'page_views', 'audit_log'];

@@ -40,6 +40,17 @@ function client() {
   };
 }
 
+async function fundDemo(api, amount) {
+  const created = await api('POST', '/wallet/deposits', { amount });
+  assert.equal(created.status, 201);
+  assert.equal(created.body.deposit.status, 'pending');
+  const admin = client();
+  await admin('POST', '/auth/login', { email: 'admin@test.local', password: 'adminpass1' });
+  const reviewed = await admin('POST', `/admin/deposits/${created.body.deposit.id}/review`, { decision: 'confirm' });
+  assert.equal(reviewed.body.deposit.status, 'succeeded');
+  return reviewed.body.deposit;
+}
+
 test('register, deposit, trade, withdraw end to end', async () => {
   const api = client();
   let r = await api('POST', '/auth/register', { email: 'ada@example.com', name: 'Ada', password: 'password123' });
@@ -47,10 +58,31 @@ test('register, deposit, trade, withdraw end to end', async () => {
 
   r = await api('POST', '/wallet/deposits', { amount: 10000 });
   assert.equal(r.status, 201);
+  assert.equal(r.body.deposit.status, 'pending');
+  const admin = client();
+  await admin('POST', '/auth/login', { email: 'admin@test.local', password: 'adminpass1' });
+  assert.equal((await admin('GET', '/admin/overview')).body.pendingDeposits, 1);
+  assert.equal((await api('GET', '/admin/reviews')).status, 403);
+  const reviews = (await admin('GET', '/admin/reviews')).body;
+  assert.equal(reviews.counts.deposits, 1);
+  assert.equal(reviews.deposits[0].email, 'ada@example.com');
+  assert.ok(reviews.users.some((u) => u.email === 'ada@example.com'));
+  assert.equal((await api('PATCH', '/admin/users/1/pnl', { pnlCents: 4_321 })).status, 403);
+  r = await admin('POST', `/admin/deposits/${r.body.deposit.id}/review`, { decision: 'confirm' });
   assert.equal(r.body.deposit.status, 'succeeded');
 
   r = await api('GET', '/wallet');
   assert.equal(r.body.balances.cashCents, 1_000_000);
+  const user = (await admin('GET', '/admin/users')).body.users.find((u) => u.email === 'ada@example.com');
+  r = await admin('PATCH', `/admin/users/${user.id}/pnl`, { pnlCents: -4_321 });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.pnlReviewNeeded, false);
+  r = await api('GET', '/portfolio');
+  assert.equal(r.body.totalPnlCents, -4_321);
+  assert.equal(r.body.equityCents, 1_000_000);
+  const pnlAudit = await ctx.db.get("SELECT actor_id, detail FROM audit_log WHERE action = 'user.pnl.update' AND target_id = ? ORDER BY id DESC LIMIT 1", [user.id]);
+  assert.ok(pnlAudit.actor_id);
+  assert.equal(JSON.parse(pnlAudit.detail).pnlCents, -4_321);
 
   // Market buy by dollar amount
   r = await api('POST', '/orders', { symbol: 'BTC-USD', side: 'buy', type: 'market', amount: 1000, clientOrderId: 'buy-1' });
@@ -92,6 +124,7 @@ test('register, deposit, trade, withdraw end to end', async () => {
   const wid = r.body.withdrawal.id;
   r = await api('GET', '/wallet');
   assert.equal(r.body.balances.heldCents, 50_000);
+  assert.equal((await admin('GET', '/admin/overview')).body.pendingWithdrawals, 1);
 
   // Too large withdrawal fails
   r = await api('POST', '/wallet/withdrawals', { amount: 999999, payoutMethodId });
@@ -102,8 +135,6 @@ test('register, deposit, trade, withdraw end to end', async () => {
   assert.equal(r.status, 403);
 
   // Admin approves
-  const admin = client();
-  await admin('POST', '/auth/login', { email: 'admin@test.local', password: 'adminpass1' });
   r = await admin('POST', `/admin/withdrawals/${wid}/review`, { decision: 'approve' });
   assert.equal(r.body.withdrawal.status, 'completed');
 
@@ -116,7 +147,7 @@ test('register, deposit, trade, withdraw end to end', async () => {
 test('limit orders hold funds, fill on price move, and cancel cleanly', async () => {
   const api = client();
   await api('POST', '/auth/register', { email: 'lim@example.com', name: 'Lim', password: 'password123' });
-  await api('POST', '/wallet/deposits', { amount: 5000 });
+  await fundDemo(api, 5000);
 
   const q = ctx.market.getQuote('ETH-USD');
   // Limit buy below market: stays open, funds held
@@ -148,7 +179,7 @@ test('limit orders hold funds, fill on price move, and cancel cleanly', async ()
 test('auto-invest plan runs and records order', async () => {
   const api = client();
   await api('POST', '/auth/register', { email: 'dca@example.com', name: 'Dca', password: 'password123' });
-  await api('POST', '/wallet/deposits', { amount: 1000 });
+  await fundDemo(api, 1000);
   const r = await api('POST', '/plans', { symbol: 'AAPL', amount: 50, interval: 'weekly', runNow: true });
   assert.equal(r.status, 201);
   assert.ok(r.body.plan.lastOrderId);
@@ -188,7 +219,7 @@ test('ledger always reconciles with positions and orders', async () => {
 test('concurrent orders cannot overspend the same balance', async () => {
   const api = client();
   await api('POST', '/auth/register', { email: 'race@example.com', name: 'Race', password: 'password123' });
-  await api('POST', '/wallet/deposits', { amount: 1000 });
+  await fundDemo(api, 1000);
   // Ten simultaneous $300 buys against $1,000: at most three can succeed.
   const results = await Promise.all(Array.from({ length: 10 }, () => api('POST', '/orders', { symbol: 'AAPL', side: 'buy', type: 'market', amount: 300 })));
   const ok = results.filter((r) => r.status === 201).length;

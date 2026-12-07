@@ -100,7 +100,6 @@ async function renderAuth(mode) {
   const mainLogin = cfg.mainSiteUrl ? `${cfg.mainSiteUrl}/account.html?next=trade` : null;
   const showShared = isLogin && cfg.sharedLogin && mainLogin;
   document.getElementById('app').innerHTML = html`
-    <div class="banner">Demo platform — all balances and trades use simulated funds and simulated prices.</div>
     <div class="auth">
       <div class="card">
         <a href="#/" class="small lp-back">← Home</a>
@@ -191,7 +190,7 @@ views.dashboard = async (main) => {
         <div class="card stat"><div class="label">Invested</div><div class="value num">${fmt.usd(p.investedCents + p.plansCents)}</div>
           <div class="small muted">${fmt.usd(p.plansCents)} in portfolios · <a href="#/portfolios">${p.tier.name} tier</a></div></div>
         <div class="card stat"><div class="label">All-time P&amp;L</div><div class="value num ${fmt.cls(p.totalPnlCents)}">${fmt.signedUsd(p.totalPnlCents)}</div>
-          <div class="small muted">vs ${fmt.usd(p.netDepositsCents)} net deposits</div></div>
+          <div class="small muted">Admin-maintained value · ${fmt.usd(p.netDepositsCents)} net deposits</div></div>
       </div>
       <div class="card">
         <h2>Holdings</h2>
@@ -558,10 +557,10 @@ const calcFee = (f, cents, network) => Math.ceil((cents * (f.feeBps || 0)) / 10_
 function depositStatus(d) {
   if (d.status === 'succeeded') return ['completed', 'Completed'];
   if (d.status === 'failed') return d.reviewNote === 'Cancelled by you' ? ['cancelled', 'Cancelled'] : ['failed', 'Failed'];
-  return d.sentAt ? ['pending', 'Checking payment'] : ['pending', 'Awaiting payment'];
+  return ['pending', 'Deposit processing'];
 }
 function withdrawalStatus(w) {
-  return { pending: ['pending', 'Under review'], completed: ['completed', 'Paid out'], rejected: ['rejected', 'Rejected'], cancelled: ['cancelled', 'Cancelled'] }[w.status] || [w.status, w.status];
+  return { pending: ['pending', 'Withdrawal processing'], completed: ['completed', 'Paid out'], rejected: ['rejected', 'Rejected'], cancelled: ['cancelled', 'Cancelled'] }[w.status] || [w.status, w.status];
 }
 const statusBadge = ([cls, label]) => html`<span class="badge ${cls}">${label}</span>`;
 
@@ -665,7 +664,9 @@ function unitsFromDollars(amount, decimals) {
   const cents = BigInt(Math.round(Number(amount) * 100));
   return decimals >= 2 ? cents * 10n ** BigInt(decimals - 2) : cents / 10n ** BigInt(2 - decimals);
 }
-const transferStatus = (t, need) => ({ pending: ['pending', 'Confirming'], credited: ['completed', 'Credited'], unmatched: ['pending', 'Needs review'], ignored: ['cancelled', 'Not credited'] })[t.status] || [t.status, t.status];
+const transferStatus = (t) => t.status === 'pending' && t.depositId
+  ? ['pending', 'Deposit processing']
+  : ({ pending: ['pending', 'Confirming'], credited: ['completed', 'Credited'], unmatched: ['pending', 'Needs review'], ignored: ['cancelled', 'Not credited'] })[t.status] || [t.status, t.status];
 
 function cryptoPanel(w, cfg) {
   const linked = w.cryptoWallets;
@@ -691,10 +692,10 @@ function cryptoPanel(w, cfg) {
         <div class="row wrap small field">${[10, 20, 50, 100].map((a) => html`<button type="button" class="small" data-cdep="${a}">${a} ${t}</button>`)}</div>
         <div class="summary field">
           <div><span class="muted">You send</span><span class="num" id="cSend">0 ${t}</span></div>
-          <div><span class="muted">Credited to your account</span><strong class="num" id="cCredit">$0.00</strong></div>
+          <div><span class="muted">Pending credit</span><strong class="num" id="cCredit">$0.00</strong></div>
           <div><span class="muted">Vision Trade fee</span><span>None</span></div>
           <div><span class="muted">Network fee</span><span>A few cents in ETH, paid by your wallet</span></div>
-          <div><span class="muted">Credited after</span><span>${cfg.confirmations} network confirmations (about a minute)</span></div>
+          <div><span class="muted">Processing</span><span>Network confirmation, then admin review</span></div>
         </div>
         <div class="field"><button class="primary" type="submit">Deposit from my wallet</button></div>
         <details class="small"><summary>Or send it yourself</summary>
@@ -706,7 +707,7 @@ function cryptoPanel(w, cfg) {
       </form>` : html`<div class="card"><h2>How it works</h2><div class="small muted stack">
           <div>1. Connect and link your wallet (one-off).</div>
           <div>2. Choose an amount. Your wallet asks you to approve sending ${t} to Vision Trade.</div>
-          <div>3. After ${cfg.confirmations} network confirmations, your balance goes up by the same amount in dollars (1 ${t} = $1).</div>
+          <div>3. After ${cfg.confirmations} network confirmations, an admin reviews the deposit before it is added to your balance (1 ${t} = $1).</div>
           <div>Withdrawals go back to your linked wallet only.</div></div></div>`}
     </div>
     ${recent.length ? html`<div class="card"><h2>Recent wallet deposits</h2><div class="table-wrap"><table><thead><tr><th>Time</th><th>From</th><th class="right">Amount</th><th>Status</th><th></th></tr></thead><tbody>${recent.map((x) => html`
@@ -718,7 +719,8 @@ views.wallet = async (main) => {
   const load = async () => {
     const w = await api('GET', '/wallet');
     const M = Object.fromEntries(w.methods.map((m) => [m.id, m]));
-    const pendingDeps = w.deposits.filter((d) => d.status === 'pending' && d.method !== 'card');
+    const pendingDeps = w.deposits.filter((d) => d.status === 'pending');
+    const openDeps = pendingDeps.filter((d) => d.method !== 'card');
     const pendingDepCents = pendingDeps.reduce((t, d) => t + d.amountCents, 0);
     const tab = walletUi.tab;
     const sel = M[walletUi.method] || M.card;
@@ -729,7 +731,7 @@ views.wallet = async (main) => {
     ].sort((a, b) => (a.at < b.at ? 1 : -1));
 
     const depositTab = html`
-      ${pendingDeps.length ? html`<div class="card"><h2>Open deposits</h2><div class="stack">${pendingDeps.map((d) => instructionsBlock(d, M[d.method]?.name || d.method))}</div></div>` : ''}
+      ${openDeps.length ? html`<div class="card"><h2>Open deposits</h2><div class="stack">${openDeps.map((d) => instructionsBlock(d, M[d.method]?.name || d.method))}</div></div>` : ''}
       <div class="card">
         <h2>Choose how to deposit</h2>
         <div class="pm-grid">${w.methods.filter((m) => m.deposit.enabled).map((m) => html`
@@ -769,7 +771,7 @@ views.wallet = async (main) => {
         </form>
         <div class="card"><h2>How withdrawals work</h2><div class="small muted stack">
           <div>1. You request a withdrawal. The amount moves to <strong>On hold</strong> straight away.</div>
-          <div>2. Our team reviews every request, usually within one business day. Higher tiers are reviewed first.</div>
+          <div>2. Your request stays in processing until our team reviews it. Higher tiers are reviewed first.</div>
           <div>3. Once approved, we pay out to your account. Any fee is taken from the amount, so you see exactly what you will receive before you confirm.</div>
           <div>You can cancel while a request is under review. Limit: ${fmt.usd(w.dailyWithdrawalCents)} per 24 hours. Cards are deposit-only.</div></div></div>
       </div>`
@@ -812,7 +814,7 @@ views.wallet = async (main) => {
       <div class="grid cols-4">
         <div class="card stat"><div class="label">Available</div><div class="value num">${fmt.usd(w.balances.cashCents)}</div><div class="small muted">Ready to trade or withdraw</div></div>
         <div class="card stat"><div class="label">On hold</div><div class="value num">${fmt.usd(w.balances.heldCents)}</div><div class="small muted">Open orders &amp; withdrawals under review</div></div>
-        <div class="card stat"><div class="label">Incoming</div><div class="value num">${fmt.usd(pendingDepCents)}</div><div class="small muted">${pendingDeps.length} deposit${pendingDeps.length === 1 ? '' : 's'} not yet received</div></div>
+        <div class="card stat"><div class="label">Deposits processing</div><div class="value num">${fmt.usd(pendingDepCents)}</div><div class="small muted">${pendingDeps.length} awaiting admin review</div></div>
         <div class="card stat"><div class="label">Withdrawal limit</div><div class="value num">${fmt.usd(w.dailyWithdrawalCents)}</div><div class="small muted">per 24 hours</div></div>
       </div>
       <div class="tabs wallet-tabs">${[['deposit', 'Deposit'], ['withdraw', 'Withdraw'], ['accounts', 'Payout accounts'], ['history', 'History']].map(([k, label]) => html`<button data-tab="${k}" class="${tab === k ? 'on' : ''}">${label}</button>`)}</div>
@@ -866,6 +868,7 @@ views.wallet = async (main) => {
             if (r.status !== 'waiting') {
               const t = r.transfers.find((x) => x.txHash === txHash.toLowerCase());
               if (t && t.status === 'credited') { toast(`${fmt.usd(t.amountCents)} added to your account`); break; }
+              if (t && t.depositId) { toast('Network confirmed. Deposit processing until admin review.'); break; }
             }
             await sleep(3000);
           }
@@ -907,7 +910,8 @@ views.wallet = async (main) => {
         if (sel.countries) takeBankName(d);
         const r = await api('POST', '/wallet/deposits', { method: sel.id, amount: d.amount, network: d.network, country: d.country, fromBank: d.bankName });
         if (r.deposit.status === 'succeeded') { toast(`${fmt.usd(r.deposit.amountCents)} added to your account`); walletUi.tab = 'history'; }
-        else toast('Payment details ready — send the transfer and include your reference');
+        else if (sel.deposit.mode === 'manual') toast('Payment details ready — send the transfer and include your reference');
+        else { toast('Deposit processing until admin review'); walletUi.tab = 'history'; }
         load();
       });
     }
@@ -1007,6 +1011,11 @@ views.admin = async (main) => {
     ]);
     const onchain = await api('GET', '/admin/onchain').catch(() => ({ enabled: false, transfers: [] }));
     const needsReview = onchain.transfers.filter((t) => t.status === 'unmatched');
+    const pnlReviewUsers = users.filter((u) => u.pnlReviewNeeded);
+    const pendingWithdrawals = withdrawals.filter((w) => w.status === 'pending');
+    const transactionReviewUsers = new Set([...pendingDeps, ...pendingWithdrawals].map((item) => item.userId));
+    const pnlOnlyUsers = pnlReviewUsers.filter((u) => !transactionReviewUsers.has(u.id));
+    const reviewCount = pendingDeps.length + pendingWithdrawals.length + pnlOnlyUsers.length + needsReview.length;
     const METHOD_SHORT = { bank_transfer: 'Bank', bank_ng: 'Bank (NG)', card: 'Card', crypto_usdt: 'USDT', wire_usd: 'Wire', crypto_wallet: 'Wallet' };
     const detailRows = (d) => (d ? Object.entries(d).map(([k, val]) => html`<div><span class="muted">${k.replace(/([A-Z])/g, ' $1').toLowerCase()}</span><span class="num">${val}</span><button type="button" class="small" data-copy="${val}">Copy</button></div>`) : html`<div class="muted">Legacy request: ${'see destination'}</div>`);
     const sum = (k) => an.series.reduce((t, d) => t + d[k], 0);
@@ -1014,10 +1023,13 @@ views.admin = async (main) => {
       <div class="top"><h1>Admin</h1></div>
       <div class="grid cols-4">
         <div class="card stat"><div class="label">Users</div><div class="value num">${o.users}</div></div>
-        <div class="card stat"><div class="label">Pending withdrawals</div><div class="value num">${o.pendingWithdrawals}</div><div class="small muted">${fmt.usd(o.pendingWithdrawalCents)} · ${o.pendingDeposits} deposit${o.pendingDeposits === 1 ? '' : 's'} to confirm</div></div>
+        <div class="card stat"><div class="label">Withdrawals processing</div><div class="value num">${o.pendingWithdrawals}</div><div class="small muted">${fmt.usd(o.pendingWithdrawalCents)} held · ${o.pendingDeposits} deposits processing</div></div>
         <div class="card stat"><div class="label">Total deposits</div><div class="value num">${fmt.usd(o.totalDepositsCents)}</div></div>
         <div class="card stat"><div class="label">Orders today</div><div class="value num">${o.ordersToday}</div><div class="small muted">${fmt.usd(o.investedCents)} in portfolios</div></div>
       </div>
+      ${reviewCount ? html`<div class="card"><div class="row"><h2>Admin review required</h2><span class="badge pending">${reviewCount} item${reviewCount === 1 ? '' : 's'}</span></div>
+        <p class="small muted">${pendingDeps.length} deposits · ${pendingWithdrawals.length} withdrawals · ${pnlReviewUsers.length} users needing P&amp;L review · ${needsReview.length} unmatched crypto transfers</p>
+      </div>` : ''}
       <div class="card">
         <div class="row"><h2>Last 30 days</h2><span class="spacer"></span><span class="small muted">Page counts only: no cookies, no IP addresses</span></div>
         <div class="an-grid">${[['views', 'Page views'], ['signups', 'Sign-ups'], ['deposits', 'Deposits'], ['orders', 'Orders'], ['investments', 'New investments']].map(([k, label]) => html`
@@ -1032,7 +1044,7 @@ views.admin = async (main) => {
           : html`<div class="empty">No open messages.</div>`
       }</div>
       ${onchain.enabled ? html`<div class="card"><div class="row"><h2>Wallet deposits (${onchain.config.token.symbol} on ${onchain.config.chainName})</h2>${needsReview.length ? html`<span class="badge pending">${needsReview.length} to review</span>` : ''}</div>
-        <p class="small muted">Deposits from linked wallets are credited automatically after ${onchain.config.confirmations} confirmations. "Needs review" means the sender's wallet isn't linked to anyone: assign it to the right user, or ignore it. Company deposit address: <span class="num">${onchain.config.depositAddress}</span></p>${
+        <p class="small muted">Deposits from linked wallets appear in the deposit queue after ${onchain.config.confirmations} confirmations and require admin approval before credit. "Needs review" means the sender's wallet isn't linked to anyone: assign it to the right user, or ignore it. Company deposit address: <span class="num">${onchain.config.depositAddress}</span></p>${
         onchain.transfers.length
           ? html`<div class="table-wrap"><table><thead><tr><th>Time</th><th>From wallet</th><th>User</th><th class="right">Amount</th><th>Status</th><th></th></tr></thead><tbody>${onchain.transfers.slice(0, 30).map((t) => html`
               <tr><td class="small muted">${fmt.date(t.createdAt)}</td><td class="num small">${shortAddr(t.from)}</td><td>${t.email || html`<span class="muted">Unknown</span>`}</td><td class="right num">${fmt.usd(t.amountCents)}</td>
@@ -1041,12 +1053,13 @@ views.admin = async (main) => {
           : html`<div class="empty">No wallet deposits yet.</div>`
       }</div>` : ''}
       <div class="card"><div class="row"><h2>Deposits to confirm</h2>${pendingDeps.length ? html`<span class="badge pending">${pendingDeps.length} waiting</span>` : ''}</div>
-        <p class="small muted">Bank, wire and USDT deposits. Match the reference and amount against your bank or wallet statement before confirming.</p>${
+        <p class="small muted">All deposits remain processing until approved. Verify payment/provider status and amount before crediting the ledger.</p>${
         pendingDeps.length
-          ? html`<div class="table-wrap"><table><thead><tr><th>Reference</th><th>User</th><th>Method</th><th class="right">Expected</th><th>Created</th><th>User says</th><th></th></tr></thead><tbody>${pendingDeps.map(
-              (d) => html`<tr><td class="num">${d.reference}</td><td>${d.email}</td><td>${METHOD_SHORT[d.method] || d.method}${d.fromBank ? html`<div class="small muted">From ${d.fromBank}${d.fromCountry ? ` (${d.fromCountry === 'GB' ? 'UK' : d.fromCountry})` : ''}</div>` : ''}</td><td class="right num">${fmt.usd(d.amountCents)}</td><td class="small muted">${fmt.date(d.createdAt)}</td>
+          ? html`<div class="table-wrap"><table><thead><tr><th>Reference</th><th>User</th><th>Method</th><th>Provider</th><th class="right">Expected</th><th>Created</th><th>User says</th><th></th></tr></thead><tbody>${pendingDeps.map(
+              (d) => html`<tr><td class="num">${d.reference}</td><td>${d.email}</td><td>${METHOD_SHORT[d.method] || d.method}${d.fromBank ? html`<div class="small muted">From ${d.fromBank}${d.fromCountry ? ` (${d.fromCountry === 'GB' ? 'UK' : d.fromCountry})` : ''}</div>` : ''}</td><td>${d.providerStatus}</td>
+                <td class="right num">${fmt.usd(d.amountCents)}</td><td class="small muted">${fmt.date(d.createdAt)}</td>
                 <td>${d.sentAt ? html`<span class="badge pending">Sent ${fmt.date(d.sentAt)}</span>` : html`<span class="small muted">Not sent yet</span>`}</td>
-                <td class="right"><button class="small buy" data-confirm-dep="${d.id}" data-amount="${d.amountCents / 100}">Confirm received</button> <button class="small" data-reject-dep="${d.id}">Reject</button></td></tr>`
+                <td class="right"><button class="small buy" data-confirm-dep="${d.id}" data-amount="${d.amountCents / 100}">Approve &amp; credit</button> <button class="small" data-reject-dep="${d.id}">Reject</button></td></tr>`
             )}</tbody></table></div>`
           : html`<div class="empty">Nothing to confirm.</div>`
       }</div>
@@ -1057,20 +1070,38 @@ views.admin = async (main) => {
                 <td>${METHOD_SHORT[w.method] || w.method}${w.status === 'pending' && w.newPayoutAccount ? html` <span class="badge pending" title="Payout account added less than 48 hours before this request">New account</span>` : ''}
                   <details class="pd"><summary class="small">${w.destination}</summary><div class="kv">${detailRows(w.payoutDetails)}</div></details></td>
                 <td class="right num">${fmt.usd(w.amountCents)}</td><td class="right num small">${w.feeCents ? fmt.usd(w.feeCents) : '—'}</td><td class="right num"><strong>${fmt.usd(w.receiveCents)}</strong></td>
-                <td>${badge(w.status)}</td>
+                <td>${statusBadge(withdrawalStatus(w))}</td>
                 <td class="right">${w.status === 'pending' ? html`<button class="small buy" data-approve="${w.id}">Approve &amp; pay</button> <button class="small" data-reject="${w.id}">Reject</button>` : html`<span class="small muted">${w.reviewNote || ''}</span>`}</td></tr>`
             )}</tbody></table></div>`
           : html`<div class="empty">No withdrawal requests.</div>`
       }</div>
-      <div class="card"><h2>Users</h2><div class="table-wrap"><table><thead><tr><th>ID</th><th>Name</th><th>Email</th><th>Role</th><th class="right">Balance</th><th>Joined</th><th>Status</th><th></th></tr></thead><tbody>${users.map(
-        (u) => html`<tr><td>${u.id}</td><td>${u.name}</td><td>${u.email}</td><td>${u.role}</td><td class="right num">${fmt.usd(u.balanceCents)}</td><td class="small muted">${fmt.date(u.createdAt)}</td><td>${badge(u.status)}</td>
+      <div class="card"><h2>Users &amp; manual P&amp;L</h2><p class="small muted">Saving P&amp;L updates the displayed value and clears the review flag; cash and equity remain ledger/holding based.</p>
+        <div class="table-wrap"><table><thead><tr><th>ID</th><th>Name</th><th>Email</th><th>Role</th><th class="right">Balance</th><th class="right">Manual P&amp;L (USD)</th><th>Review</th><th>Joined</th><th>Status</th><th></th></tr></thead><tbody>${users.map(
+        (u) => html`<tr><td>${u.id}</td><td>${u.name}</td><td>${u.email}</td><td>${u.role}</td><td class="right num">${fmt.usd(u.balanceCents)}</td>
+          <td><div class="row"><input aria-label="Manual P&amp;L for ${u.email}" data-pnl="${u.id}" type="number" step="0.01" value="${(u.manualPnlCents / 100).toFixed(2)}"><button class="small" data-save-pnl="${u.id}">Save</button></div></td>
+          <td>${u.pnlReviewNeeded ? html`<span class="badge pending">Review needed</span><div class="small muted">${u.pnlReviewNote || ''}</div>` : html`<span class="small muted">Clear</span>`}</td>
+          <td class="small muted">${fmt.date(u.createdAt)}</td><td>${badge(u.status)}</td>
           <td class="right">${u.id === state.user.id ? '' : html`<button class="small" data-user="${u.id}" data-to="${u.status === 'active' ? 'suspended' : 'active'}">${u.status === 'active' ? 'Suspend' : 'Reactivate'}</button>`}</td></tr>`
       )}</tbody></table></div></div>`.s;
 
+    const optionalPnl = () => {
+      const value = prompt('Optional manual total P&L in USD (leave blank to keep the current value):', '');
+      if (value === null) return null;
+      if (!value.trim()) return {};
+      if (!/^-?\d+(?:\.\d{1,2})?$/.test(value.trim())) throw new Error('Enter a P&L amount with up to two decimal places');
+      const pnlCents = Math.round(Number(value) * 100);
+      if (!Number.isSafeInteger(pnlCents)) throw new Error('P&L amount is out of range');
+      return { pnlCents };
+    };
     const review = async (id, decision) => {
       const note = decision === 'reject' ? prompt('Reason for rejection (shown to the user):') : null;
       if (decision === 'reject' && note === null) return;
-      try { await api('POST', `/admin/withdrawals/${id}/review`, { decision, note: note || undefined }); toast(`Withdrawal ${decision === 'approve' ? 'approved' : 'rejected'}`); load(); } catch (err) { toast(err.message, true); }
+      try {
+        const pnl = optionalPnl();
+        if (pnl === null) return;
+        await api('POST', `/admin/withdrawals/${id}/review`, { decision, note: note || undefined, pnlCents: pnl.pnlCents });
+        toast(`Withdrawal ${decision === 'approve' ? 'approved' : 'rejected'}`); load();
+      } catch (err) { toast(err.message, true); }
     };
     $$('[data-approve]', main).forEach((b) => (b.onclick = async () => {
       const w = withdrawals.find((x) => String(x.id) === b.dataset.approve);
@@ -1078,7 +1109,12 @@ views.admin = async (main) => {
         const to = w.payoutDetails && w.payoutDetails.address;
         const txHash = prompt(`Send ${(w.receiveCents / 100).toFixed(2)} ${onchain.config ? onchain.config.token.symbol : 'USDC'} from the company wallet to:\n${to}\n\nThen paste the transaction hash (0x…) here. We'll check it on the network before marking this paid.`);
         if (!txHash) return;
-        try { await api('POST', `/admin/withdrawals/${w.id}/review`, { decision: 'approve', txHash: txHash.trim() }); toast('Payment verified on-chain; withdrawal completed'); load(); } catch (err) { toast(err.message, true); }
+        try {
+          const pnl = optionalPnl();
+          if (pnl === null) return;
+          await api('POST', `/admin/withdrawals/${w.id}/review`, { decision: 'approve', txHash: txHash.trim(), pnlCents: pnl.pnlCents });
+          toast('Payment verified on-chain; withdrawal completed'); load();
+        } catch (err) { toast(err.message, true); }
         return;
       }
       if (confirm('Approve and send this payout? Check the payout details first.')) review(b.dataset.approve, 'approve');
@@ -1086,7 +1122,7 @@ views.admin = async (main) => {
     $$('[data-assign]', main).forEach((b) => (b.onclick = async () => {
       const email = prompt('Credit this deposit to which user? Enter their email:');
       if (!email) return;
-      try { await api('POST', `/admin/onchain/${b.dataset.assign}/resolve`, { email }); toast('Assigned; it will be credited after confirmations'); load(); } catch (err) { toast(err.message, true); }
+      try { await api('POST', `/admin/onchain/${b.dataset.assign}/resolve`, { email }); toast('Assigned; after confirmations it will enter deposit review'); load(); } catch (err) { toast(err.message, true); }
     }));
     $$('[data-ignore]', main).forEach((b) => (b.onclick = async () => {
       const note = prompt('Reason for ignoring this transfer (for the audit log):', 'Unknown sender');
@@ -1094,16 +1130,32 @@ views.admin = async (main) => {
       try { await api('POST', `/admin/onchain/${b.dataset.ignore}/resolve`, { ignore: true, note }); toast('Transfer ignored'); load(); } catch (err) { toast(err.message, true); }
     }));
     $$('[data-copy]', main).forEach((b) => (b.onclick = async () => { try { await navigator.clipboard.writeText(b.dataset.copy); toast('Copied'); } catch { toast('Copy failed', true); } }));
-    const reviewDep = async (id, body, msg) => { try { await api('POST', `/admin/deposits/${id}/review`, body); toast(msg); load(); } catch (err) { toast(err.message, true); } };
+    const reviewDep = async (id, body, msg) => {
+      try {
+        const pnl = optionalPnl();
+        if (pnl === null) return;
+        await api('POST', `/admin/deposits/${id}/review`, { ...body, pnlCents: pnl.pnlCents });
+        toast(msg); load();
+      } catch (err) { toast(err.message, true); }
+    };
     $$('[data-confirm-dep]', main).forEach((b) => (b.onclick = () => {
       const got = prompt('Amount actually received (USD):', b.dataset.amount);
       if (got === null) return;
-      reviewDep(b.dataset.confirmDep, { decision: 'confirm', receivedAmount: got }, 'Deposit confirmed and credited');
+      reviewDep(b.dataset.confirmDep, { decision: 'confirm', receivedAmount: got }, 'Deposit approved and credited');
     }));
     $$('[data-reject-dep]', main).forEach((b) => (b.onclick = () => {
       const note = prompt('Reason (shown to the user):', 'Payment not received');
       if (note === null) return;
       reviewDep(b.dataset.rejectDep, { decision: 'reject', note: note || undefined }, 'Deposit rejected');
+    }));
+    $$('[data-save-pnl]', main).forEach((b) => (b.onclick = async () => {
+      const input = $(`[data-pnl="${CSS.escape(b.dataset.savePnl)}"]`, main);
+      const pnlCents = Math.round(Number(input.value) * 100);
+      if (!/^-?\d+(?:\.\d{1,2})?$/.test(input.value.trim()) || !Number.isSafeInteger(pnlCents)) { toast('Enter a valid P&L amount in USD with up to two decimal places', true); return; }
+      try {
+        await api('PATCH', `/admin/users/${b.dataset.savePnl}/pnl`, { pnlCents });
+        toast('Manual P&L saved'); load();
+      } catch (err) { toast(err.message, true); }
     }));
     $$('[data-reject]', main).forEach((b) => (b.onclick = () => review(b.dataset.reject, 'reject')));
     $$('[data-user]', main).forEach((b) => (b.onclick = async () => {

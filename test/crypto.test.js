@@ -98,7 +98,7 @@ test('linking needs a real signature from that wallet', async () => {
   assert.equal((await thief('POST', '/wallet/crypto/wallets', { token: m.token, signature: await mine.signMessage(m.message) })).status, 400);
 });
 
-test('deposit reported by the app is credited after 3 confirmations, exactly once', async () => {
+test('deposit reported by the app waits for admin approval after 3 confirmations', async () => {
   const api = await newUser('c4@example.com');
   const w = Wallet.createRandom();
   await link(api, w);
@@ -109,13 +109,22 @@ test('deposit reported by the app is credited after 3 confirmations, exactly onc
   assert.equal(await cash(api), 0);
   chain.mine(2);
   r = await api('POST', '/wallet/crypto/deposits', { txHash: tx }); // reporting again is harmless
-  assert.equal(r.body.transfers[0].status, 'credited');
-  assert.equal(await cash(api), 2_550);
-  await ctx.crypto.scan(); await ctx.crypto.scan(); // the scanner sees it too, but credits nothing twice
-  assert.equal(await cash(api), 2_550);
+  assert.equal(r.body.transfers[0].status, 'pending');
+  assert.equal(await cash(api), 0);
+  await ctx.crypto.scan(); await ctx.crypto.scan(); // the scanner sees it too, but queues nothing twice
+  assert.equal(await cash(api), 0);
   const dep = (await api('GET', '/wallet')).body.deposits[0];
   assert.equal(dep.method, 'crypto_wallet');
-  assert.equal(dep.status, 'succeeded');
+  assert.equal(dep.status, 'pending');
+  assert.equal(dep.providerStatus, 'succeeded');
+  const a = await admin();
+  const pendingForUser = (await a('GET', '/admin/deposits?status=pending')).body.deposits.filter((d) => d.email === 'c4@example.com');
+  assert.equal(pendingForUser.length, 1);
+  assert.equal(pendingForUser[0].providerStatus, 'succeeded');
+  await a('POST', `/admin/deposits/${dep.id}/review`, { decision: 'confirm' });
+  assert.equal(await cash(api), 2_550);
+  assert.equal((await api('GET', '/wallet')).body.deposits[0].status, 'succeeded');
+  assert.equal((await a('GET', '/admin/onchain?status=credited')).body.transfers[0].status, 'credited');
 });
 
 test('bad deposit reports are refused; not-yet-mined is "waiting"', async () => {
@@ -134,7 +143,7 @@ test('bad deposit reports are refused; not-yet-mined is "waiting"', async () => 
   assert.equal(await cash(api), 0);
 });
 
-test('scanner finds deposits nobody reported; unknown senders wait for the admin', async () => {
+test('scanner queues known-wallet deposits; unmatched senders need assignment and approval', async () => {
   const api = await newUser('c6@example.com');
   const w = Wallet.createRandom(), stranger = Wallet.createRandom();
   await link(api, w);
@@ -142,7 +151,9 @@ test('scanner finds deposits nobody reported; unknown senders wait for the admin
   const strangerTx = chain.send({ from: stranger.address, value: usdc(7) });
   chain.mine(3);
   await ctx.crypto.scan();
-  assert.equal(await cash(api), 1_000);
+  assert.equal(await cash(api), 0);
+  const knownDeposit = (await api('GET', '/wallet')).body.deposits[0];
+  assert.equal(knownDeposit.status, 'pending');
 
   const a = await admin();
   const unmatched = (await a('GET', '/admin/onchain?status=unmatched')).body.transfers;
@@ -150,8 +161,15 @@ test('scanner finds deposits nobody reported; unknown senders wait for the admin
   assert.ok(t);
   assert.equal((await api('POST', `/admin/onchain/${t.id}/resolve`, { email: 'c6@example.com' })).status, 403);
   const r = await a('POST', `/admin/onchain/${t.id}/resolve`, { email: 'c6@example.com' });
-  assert.equal(r.body.transfer.status, 'credited');
+  assert.equal(r.body.transfer.status, 'pending');
+  assert.equal(await cash(api), 0);
+  const queue = (await a('GET', '/admin/deposits?status=pending')).body.deposits.filter((x) => x.email === 'c6@example.com');
+  assert.equal(queue.length, 2);
+  for (const deposit of queue) {
+    await a('POST', `/admin/deposits/${deposit.id}/review`, { decision: 'confirm' });
+  }
   assert.equal(await cash(api), 1_700);
+  assert.equal((await a('GET', '/admin/onchain?status=credited')).body.transfers.filter((x) => x.email === 'c6@example.com').length, 2);
 });
 
 test('linking a wallet later picks up its earlier unmatched deposits', async () => {
@@ -163,6 +181,10 @@ test('linking a wallet later picks up its earlier unmatched deposits', async () 
   assert.equal(await cash(api), 0);
   await link(api, w);
   await ctx.crypto.confirmPending();
+  assert.equal(await cash(api), 0);
+  const dep = (await api('GET', '/wallet')).body.deposits[0];
+  assert.equal(dep.status, 'pending');
+  await (await admin())('POST', `/admin/deposits/${dep.id}/review`, { decision: 'confirm' });
   assert.equal(await cash(api), 300);
 });
 
@@ -173,6 +195,8 @@ test('crypto withdrawal: admin must prove the payment on-chain', async () => {
   chain.send({ from: w.address, value: usdc(100) });
   chain.mine(3);
   await ctx.crypto.scan();
+  const deposit = (await api('GET', '/wallet')).body.deposits[0];
+  await (await admin())('POST', `/admin/deposits/${deposit.id}/review`, { decision: 'confirm' });
   const pmId = (await api('GET', '/wallet')).body.payoutMethods[0].id;
   let r = await api('POST', '/wallet/withdrawals', { amount: 40, payoutMethodId: pmId });
   assert.equal(r.status, 201);

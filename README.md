@@ -35,10 +35,10 @@ Vision Trade shares login with the Neodrive / Vision Enterprise site through **S
 | Accounts | Register, sign in/out (HttpOnly session cookie, scrypt password hashing) |
 | Markets | 15 instruments across 4 asset classes with live bid/ask streamed over SSE |
 | Trading | Market orders by USD amount or quantity; limit orders that hold funds/units until filled or cancelled; fractional quantities; per-instrument commission + spread |
-| Portfolio | Equity, available/held cash, positions with average cost, unrealised and realised P&L, all-time P&L vs net deposits |
+| Portfolio | Equity, available/held cash, positions with average cost, unrealised and realised P&L, and admin-managed total P&L |
 | Invest | Recurring buys (auto-invest / dollar-cost averaging): hourly, daily, weekly, monthly; pause/resume/delete |
-| Wallet | Four methods: Nigerian bank transfer, card (instant, 1.5% fee), USDT (TRC20/ERC20) and international wire. Bank/wire/USDT deposits get payment instructions with a unique reference and are credited when an admin confirms receipt. Withdrawals go only to saved payout accounts (validated NUBAN / USDT address / SWIFT+IBAN), show the fee and amount received up front, are held until an admin approves, and can be cancelled while under review. Cards are deposit-only. |
-| Admin | Overview stats, deposits-to-confirm queue (credit the amount actually received), withdrawal queue with full payout details, fees and a "new account" flag, suspend/reactivate users, audit log API |
+| Wallet | Deposits remain in processing until admin approval (including simulated card deposits; card fee is 1.5%). Withdrawals hold funds until admin approval and can be cancelled while pending. |
+| Admin | Deposit/withdrawal review queues, pending-review alerts, manual P&L controls, user suspension, and audit log API |
 
 ## Architecture
 

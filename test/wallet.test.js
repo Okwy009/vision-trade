@@ -49,14 +49,27 @@ test('wallet lists the four methods and US, UK and Australian banks', async () =
   assert.deepEqual(w.payoutMethods, []);
 });
 
-test('card deposit is instant, fee charged on top', async () => {
+test('card deposit stays pending until admin approval; fee charged on top', async () => {
   const api = await newUser('card@example.com');
   const r = await api('POST', '/wallet/deposits', { method: 'card', amount: 200 });
   assert.equal(r.status, 201);
-  assert.equal(r.body.deposit.status, 'succeeded');
+  assert.equal(r.body.deposit.status, 'pending');
+  assert.equal(r.body.deposit.providerStatus, 'pending');
   assert.equal(r.body.deposit.feeCents, 300); // 1.5% of $200
   assert.match(r.body.deposit.reference, /^VT-D-[A-Z2-9]{8}$/);
+  assert.equal(await cash(api), 0);
+  let portfolio = (await api('GET', '/portfolio')).body;
+  assert.equal(portfolio.pnlReviewNeeded, true);
+
+  const admin = await adminClient();
+  assert.equal((await admin('GET', '/admin/deposits?status=pending')).body.deposits[0].id, r.body.deposit.id);
+  const approved = await admin('POST', `/admin/deposits/${r.body.deposit.id}/review`, { decision: 'confirm', pnlCents: 2_500 });
+  assert.equal(approved.body.deposit.status, 'succeeded');
   assert.equal(await cash(api), 20_000);
+  portfolio = (await api('GET', '/portfolio')).body;
+  assert.equal(portfolio.totalPnlCents, 2_500);
+  assert.equal(portfolio.equityCents, 20_000);
+  assert.equal(portfolio.pnlReviewNeeded, false);
 });
 
 test('bank transfer deposit waits for admin confirmation', async () => {
@@ -90,10 +103,11 @@ test('bank transfer deposit waits for admin confirmation', async () => {
   const queue = (await admin('GET', '/admin/deposits?status=pending')).body.deposits;
   assert.ok(queue.some((x) => x.id === d.id && x.email === 'bank@example.com'));
   // Credit what actually arrived
-  r = await admin('POST', `/admin/deposits/${d.id}/review`, { decision: 'confirm', receivedAmount: 990 });
+  r = await admin('POST', `/admin/deposits/${d.id}/review`, { decision: 'confirm', receivedAmount: 990, pnlCents: 7_500 });
   assert.equal(r.body.deposit.status, 'succeeded');
   assert.equal(r.body.deposit.amountCents, 99_000);
   assert.equal(await cash(api), 99_000);
+  assert.equal((await api('GET', '/portfolio')).body.totalPnlCents, 7_500);
 
   // Confirming twice is refused and credits nothing more
   assert.equal((await admin('POST', `/admin/deposits/${d.id}/review`, { decision: 'confirm' })).status, 400);
@@ -117,6 +131,7 @@ test('manual deposits can be cancelled or rejected; limits per method apply', as
   const r = await admin('POST', `/admin/deposits/${wire.id}/review`, { decision: 'reject', note: 'No payment found' });
   assert.equal(r.body.deposit.status, 'failed');
   assert.equal(await cash(api), 0);
+  assert.equal((await api('GET', '/portfolio')).body.pnlReviewNeeded, true);
 });
 
 test('payout accounts are validated; cards cannot receive withdrawals', async () => {
@@ -156,7 +171,10 @@ test('payout accounts are validated; cards cannot receive withdrawals', async ()
 
 test('withdrawals: fee comes out of the amount, admin sees full payout details', async () => {
   const api = await newUser('withdraw@example.com');
-  await api('POST', '/wallet/deposits', { method: 'card', amount: 1000 });
+  const admin = await adminClient();
+  const deposit = await api('POST', '/wallet/deposits', { method: 'card', amount: 1000 });
+  await admin('POST', `/admin/deposits/${deposit.body.deposit.id}/review`, { decision: 'confirm', pnlCents: -1_234 });
+  assert.equal((await api('GET', '/portfolio')).body.totalPnlCents, -1_234);
   const wire = (await api('POST', '/wallet/payout-methods', { type: 'wire_usd', details: { beneficiaryName: 'Withdraw Tester', bankName: 'Barclays', swift: 'BARCGB22', accountNumber: 'GB29NWBK60161331926819', country: 'United Kingdom' } })).body.payoutMethod;
   const usdt = (await api('POST', '/wallet/payout-methods', { type: 'crypto_usdt', details: { network: 'ERC20', address: '0x' + 'b'.repeat(40) } })).body.payoutMethod;
 
@@ -173,26 +191,38 @@ test('withdrawals: fee comes out of the amount, admin sees full payout details',
 
   // Someone else's payout account is refused
   const other = await newUser('thief@example.com');
-  await other('POST', '/wallet/deposits', { method: 'card', amount: 500 });
+  const otherDeposit = await other('POST', '/wallet/deposits', { method: 'card', amount: 500 });
+  await admin('POST', `/admin/deposits/${otherDeposit.body.deposit.id}/review`, { decision: 'confirm' });
   assert.equal((await other('POST', '/wallet/withdrawals', { amount: 100, payoutMethodId: wire.id })).status, 400);
 
   const w = (await api('GET', '/wallet')).body;
   assert.equal(w.balances.cashCents, 100_000 - 30_000 - 10_000);
   assert.equal(w.balances.heldCents, 40_000);
 
-  const admin = await adminClient();
   const queue = (await admin('GET', '/admin/withdrawals?status=pending')).body.withdrawals;
   const item = queue.find((x) => x.id === wid);
   assert.equal(item.payoutDetails.swift, 'BARCGB22');
   assert.equal(item.payoutDetails.accountNumber, 'GB29NWBK60161331926819');
   assert.equal(item.newPayoutAccount, true);
 
-  r = await admin('POST', `/admin/withdrawals/${wid}/review`, { decision: 'approve' });
+  r = await admin('POST', `/admin/withdrawals/${wid}/review`, { decision: 'approve', pnlCents: 5_600 });
   assert.equal(r.body.withdrawal.status, 'completed');
+  let portfolio = (await api('GET', '/portfolio')).body;
+  assert.equal(portfolio.totalPnlCents, 5_600);
+  assert.equal(portfolio.pnlReviewNeeded, false); // explicit P&L save clears the flag despite another pending withdrawal
   const after = (await api('GET', '/wallet')).body;
   assert.equal(after.balances.heldCents, 10_000);
   assert.equal(after.balances.cashCents, 60_000);
   const done = after.withdrawals.find((x) => x.id === wid);
   assert.equal(done.status, 'completed');
   assert.equal(done.receiveCents, 27_500);
+
+  const secondId = (await api('GET', '/wallet')).body.withdrawals.find((x) => x.status === 'pending').id;
+  r = await admin('POST', `/admin/withdrawals/${secondId}/review`, { decision: 'reject', note: 'Rejected during review' });
+  assert.equal(r.body.withdrawal.status, 'rejected');
+  const released = (await api('GET', '/wallet')).body.balances;
+  assert.equal(released.heldCents, 0);
+  assert.equal(released.cashCents, 70_000);
+  const rejectionAudit = await ctx.db.get("SELECT id FROM audit_log WHERE action = 'withdrawal.reject' AND target_id = ?", [secondId]);
+  assert.ok(rejectionAudit);
 });

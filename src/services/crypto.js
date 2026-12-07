@@ -1,7 +1,6 @@
 'use strict';
 const crypto = require('node:crypto');
 const { verifyMessage, getAddress, isAddress } = require('ethers');
-const ledger = require('../lib/ledger');
 const { HttpError } = require('../lib/errors');
 const { nowIso } = require('../db');
 
@@ -19,7 +18,8 @@ const unb64 = (s) => Buffer.from(s, 'base64url').toString();
  *    know the wallet is theirs. Linked wallets become payout accounts automatically.
  *  - Deposit: the user sends the token (e.g. USDC) to the company deposit address. We see it either
  *    when the app reports the transaction hash, or when the background scanner reads the chain.
- *    Transfers from a linked wallet are credited after N confirmations; others wait for an admin.
+ *    Transfers from linked wallets enter admin review after N confirmations; unmatched senders
+ *    must first be assigned by an admin.
  *  - Withdraw: the admin pays from the company wallet and pastes the transaction hash; we check on
  *    the chain that it really paid the user's linked wallet at least the right amount.
  * The server never holds a private key.
@@ -160,15 +160,28 @@ class CryptoService {
     if (t.token !== this.token || t.to !== this.depositAddress) return null;
     const from = t.from.toLowerCase();
     const owner = await this.db.get('SELECT user_id FROM crypto_wallets WHERE address = ? AND unlinked_at IS NULL', [from]);
+    let inserted = true;
     try {
       await this.db.insert(
         'INSERT INTO onchain_transfers (chain_id, tx_hash, log_index, token, from_address, to_address, amount_units, block_number, user_id, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
         [this.c.chainId, t.txHash.toLowerCase(), t.logIndex, t.token.toLowerCase(), from, t.to.toLowerCase(), t.value.toString(), t.blockNumber, owner ? owner.user_id : null, owner ? 'pending' : 'unmatched', nowIso()]
       );
     } catch (err) {
-      if (!require('../db').isUniqueViolation(err)) throw err; // already seen: fine
+      if (!require('../db').isUniqueViolation(err)) throw err;
+      inserted = false;
     }
-    return this.db.get('SELECT * FROM onchain_transfers WHERE chain_id = ? AND tx_hash = ? AND log_index = ?', [this.c.chainId, t.txHash.toLowerCase(), t.logIndex]);
+    const transfer = await this.db.get('SELECT * FROM onchain_transfers WHERE chain_id = ? AND tx_hash = ? AND log_index = ?', [this.c.chainId, t.txHash.toLowerCase(), t.logIndex]);
+    if (owner && inserted) {
+      await this.db.tx(async () => {
+        await this.db.lockUser(owner.user_id);
+        await this.db.run('UPDATE users SET pnl_review_needed = 1, pnl_review_note = ? WHERE id = ?', ['Crypto deposit is awaiting network confirmation and admin processing', owner.user_id]);
+        await this.db.audit({
+          actorId: owner.user_id, action: 'deposit.onchain.detected', targetType: 'onchain_transfer', targetId: Number(transfer.id),
+          detail: { txHash: transfer.tx_hash, blockNumber: Number(transfer.block_number) },
+        });
+      });
+    }
+    return transfer;
   }
 
   // The app reports a transaction it just sent, so the user does not wait for the scanner.
@@ -185,23 +198,23 @@ class CryptoService {
     return { status: 'seen', transfers: await this.listTransfers(user.id) };
   }
 
-  // Credit every pending transfer that has enough confirmations.
+  // Queue every pending transfer with enough confirmations for admin review.
   async confirmPending(head) {
     if (!this.enabled) return 0;
     const tip = head ?? (await this.chain.blockNumber());
     const ready = await this.db.all("SELECT * FROM onchain_transfers WHERE status = 'pending' AND block_number <= ?", [tip - this.c.confirmations + 1]);
     let n = 0;
-    for (const t of ready) if (await this._credit(t.id)) n++;
+    for (const t of ready) if (await this._queueDepositForReview(t.id)) n++;
     return n;
   }
 
-  async _credit(transferId) {
+  async _queueDepositForReview(transferId) {
     const t0 = await this.db.get('SELECT user_id FROM onchain_transfers WHERE id = ?', [transferId]);
     if (!t0 || !t0.user_id) return false;
     return this.db.tx(async () => {
       await this.db.lockUser(t0.user_id);
       const t = await this.db.get('SELECT * FROM onchain_transfers WHERE id = ?', [transferId]);
-      if (t.status !== 'pending' || !t.user_id) return false;
+      if (t.status !== 'pending' || !t.user_id || t.deposit_id) return false;
       const cents = this.centsFromUnits(t.amount_units);
       if (cents <= 0) {
         await this.db.run("UPDATE onchain_transfers SET status = 'ignored', note = 'Below one cent' WHERE id = ?", [t.id]);
@@ -209,12 +222,12 @@ class CryptoService {
       }
       const details = [['Network', this.c.chainName], ['From wallet', getAddress(t.from_address)], ['Transaction', t.tx_hash]];
       const depositId = await this.db.insert(
-        "INSERT INTO deposits (user_id, amount_cents, status, provider, provider_ref, method, fee_cents, reference, details, created_at, completed_at) VALUES (?,?, 'succeeded', 'onchain', ?, 'crypto_wallet', 0, ?, ?, ?, ?)",
-        [t.user_id, cents, `${t.tx_hash}:${t.log_index}`, `${t.tx_hash.slice(0, 10)}…${t.tx_hash.slice(-6)}`, JSON.stringify(details), t.created_at, nowIso()]
+        "INSERT INTO deposits (user_id, amount_cents, status, provider_status, provider, provider_ref, method, fee_cents, reference, details, created_at) VALUES (?,?, 'pending', 'succeeded', 'onchain', ?, 'crypto_wallet', 0, ?, ?, ?)",
+        [t.user_id, cents, `${t.tx_hash}:${t.log_index}`, `${t.tx_hash.slice(0, 10)}…${t.tx_hash.slice(-6)}`, JSON.stringify(details), t.created_at]
       );
-      await ledger.credit(this.db, t.user_id, cents, 'deposit', { refType: 'deposit', refId: Number(depositId), memo: `Deposit · ${this.c.tokenSymbol} from ${short(getAddress(t.from_address))}` });
-      await this.db.run("UPDATE onchain_transfers SET status = 'credited', deposit_id = ?, credited_at = ? WHERE id = ?", [depositId, nowIso(), t.id]);
-      await this.db.audit({ actorId: t.user_id, action: 'deposit.onchain', targetType: 'deposit', targetId: depositId, detail: { txHash: t.tx_hash, cents } });
+      await this.db.run('UPDATE onchain_transfers SET deposit_id = ? WHERE id = ?', [depositId, t.id]);
+      await this.db.run('UPDATE users SET pnl_review_needed = 1, pnl_review_note = ? WHERE id = ?', [`Crypto deposit #${depositId} is awaiting admin processing`, t.user_id]);
+      await this.db.audit({ actorId: t.user_id, action: 'deposit.onchain.pending_review', targetType: 'deposit', targetId: depositId, detail: { txHash: t.tx_hash, cents } });
       return true;
     });
   }
@@ -275,14 +288,21 @@ class CryptoService {
     if (!t) throw new HttpError(404, 'Transfer not found');
     if (t.status !== 'unmatched') throw new HttpError(400, `Transfer is already ${t.status}`);
     if (ignore) {
-      await this.db.run("UPDATE onchain_transfers SET status = 'ignored', note = ? WHERE id = ?", [String(note || 'Ignored by admin').slice(0, 300), id]);
+      await this.db.tx(async () => {
+        await this.db.run("UPDATE onchain_transfers SET status = 'ignored', note = ? WHERE id = ?", [String(note || 'Ignored by admin').slice(0, 300), id]);
+        await this.db.audit({ actorId: admin.id, action: 'onchain.ignore', targetType: 'onchain_transfer', targetId: id, detail: { email } });
+      });
     } else {
       const u = await this.db.get('SELECT id FROM users WHERE email = ?', [String(email || '').trim().toLowerCase()]);
       if (!u) throw new HttpError(404, 'No user with that email');
-      await this.db.run("UPDATE onchain_transfers SET user_id = ?, status = 'pending', note = ? WHERE id = ?", [u.id, String(note || 'Assigned by admin').slice(0, 300), id]);
+      await this.db.tx(async () => {
+        await this.db.lockUser(u.id);
+        await this.db.run("UPDATE onchain_transfers SET user_id = ?, status = 'pending', note = ? WHERE id = ?", [u.id, String(note || 'Assigned by admin').slice(0, 300), id]);
+        await this.db.run('UPDATE users SET pnl_review_needed = 1, pnl_review_note = ? WHERE id = ?', ['Assigned crypto deposit is awaiting network confirmation and admin processing', u.id]);
+        await this.db.audit({ actorId: admin.id, action: 'onchain.assign', targetType: 'onchain_transfer', targetId: id, detail: { email } });
+      });
       await this.confirmPending();
     }
-    await this.db.audit({ actorId: admin.id, action: ignore ? 'onchain.ignore' : 'onchain.assign', targetType: 'onchain_transfer', targetId: id, detail: { email } });
     return this._serialize(await this.db.get('SELECT t.*, u.email FROM onchain_transfers t LEFT JOIN users u ON u.id = t.user_id WHERE t.id = ?', [id]));
   }
 

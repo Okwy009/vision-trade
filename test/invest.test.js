@@ -28,7 +28,15 @@ function client() {
 async function newUser(email, deposit) {
   const api = client();
   await api('POST', '/auth/register', { email, name: 'Test', password: 'password123' });
-  for (let left = deposit; left > 0; left -= 100_000) await api('POST', '/wallet/deposits', { amount: Math.min(left, 100_000) });
+  const admin = client();
+  await admin('POST', '/auth/login', { email: 'admin@test.local', password: 'adminpass1' });
+  for (let left = deposit; left > 0; left -= 100_000) {
+    const amount = Math.min(left, 100_000);
+    const created = await api('POST', '/wallet/deposits', { amount });
+    assert.equal(created.body.deposit.status, 'pending');
+    const reviewed = await admin('POST', `/admin/deposits/${created.body.deposit.id}/review`, { decision: 'confirm' });
+    assert.equal(reviewed.body.deposit.status, 'succeeded');
+  }
   return api;
 }
 
