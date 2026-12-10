@@ -297,6 +297,33 @@ function apiRouter({ db, config, market, trading, wallet, autoInvest, invest, pa
     res.json({ users });
   }));
 
+  r.get('/admin/users/:id/dashboard', requireAuth, requireAdmin, route(async (req, res) => {
+    const id = v.id(req.params.id);
+    const user = await db.get('SELECT id, email, name FROM users WHERE id = ?', [id]);
+    if (!user) throw new HttpError(404, 'User not found');
+    const [portfolio, orders, balances, deposits, withdrawals, transactions, cryptoTransfers] = await Promise.all([
+      trading.portfolio(id),
+      trading.listOrders(id, { limit: 8 }),
+      ledger.balances(db, id),
+      wallet.listDeposits(id),
+      wallet.listWithdrawals(id),
+      wallet.transactions(id),
+      crypto.enabled ? crypto.listTransfers(id) : [],
+    ]);
+    await db.audit({
+      actorId: req.user.id,
+      action: 'admin.view_user_dashboard',
+      targetType: 'user',
+      targetId: id,
+    });
+    res.json({
+      user: { id: Number(user.id), email: user.email, name: user.name },
+      portfolio,
+      orders,
+      wallet: { balances, deposits, withdrawals, transactions, cryptoTransfers },
+    });
+  }));
+
   r.patch('/admin/users/:id/pnl', requireAdmin, route(async (req, res) => {
     res.json(await wallet.setManualPnl(req.user, v.id(req.params.id), req.body.pnlCents));
   }));

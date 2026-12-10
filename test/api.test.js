@@ -185,6 +185,49 @@ test('admin cash adjustments are append-only, audited, and can update P&L atomic
   assert.equal((await ctx.db.all("SELECT id FROM ledger_entries WHERE user_id = ? AND kind = 'admin_cash_adjustment'", [userId])).length, 2);
 });
 
+test('admin can inspect a user dashboard with accurate portfolio and wallet activity', async () => {
+  const userApi = client();
+  const registered = await userApi('POST', '/auth/register', { email: 'preview-user@example.com', name: 'Preview User', password: 'password123' });
+  const userId = registered.body.user.id;
+  const admin = client();
+  await admin('POST', '/auth/login', { email: 'admin@test.local', password: 'adminpass1' });
+
+  assert.equal((await userApi('GET', `/admin/users/${userId}/dashboard`)).status, 403);
+  assert.equal((await admin('GET', '/admin/users/999999/dashboard')).status, 404);
+
+  await fundDemo(userApi, 1000);
+  await admin('PATCH', `/admin/users/${userId}/pnl`, { pnlCents: -2_750 });
+  const order = await userApi('POST', '/orders', { symbol: 'AAPL', side: 'buy', type: 'market', amount: 100 });
+  assert.equal(order.status, 201);
+  const payout = await userApi('POST', '/wallet/payout-methods', {
+    type: 'bank_transfer',
+    details: { country: 'US', bankName: 'Chase (JPMorgan Chase Bank)', routingNumber: '021000021', accountNumber: '123456789', accountName: 'Preview User' },
+  });
+  assert.equal(payout.status, 201);
+  const withdrawal = await userApi('POST', '/wallet/withdrawals', { amount: 50, payoutMethodId: payout.body.payoutMethod.id });
+  assert.equal(withdrawal.status, 201);
+
+  const response = await admin('GET', `/admin/users/${userId}/dashboard`);
+  assert.equal(response.status, 200);
+  assert.equal(response.body.user.email, 'preview-user@example.com');
+  assert.equal(response.body.portfolio.cashCents, response.body.wallet.balances.cashCents);
+  assert.equal(response.body.portfolio.heldCents, response.body.wallet.balances.heldCents);
+  assert.equal(response.body.portfolio.totalPnlCents, -2_750);
+  assert.ok(response.body.portfolio.equityCents > 0);
+  assert.ok(response.body.portfolio.positions.some((position) => position.symbol === 'AAPL'));
+  assert.ok(response.body.orders.some((item) => item.id === order.body.order.id));
+  assert.ok(response.body.wallet.deposits.some((item) => item.status === 'succeeded'));
+  assert.ok(response.body.wallet.withdrawals.some((item) => item.id === withdrawal.body.withdrawal.id && item.status === 'pending'));
+  assert.ok(response.body.wallet.transactions.length > 0);
+
+  const audit = await ctx.db.get(
+    "SELECT actor_id, action, target_id FROM audit_log WHERE action = 'admin.view_user_dashboard' AND target_id = ? ORDER BY id DESC LIMIT 1",
+    [userId]
+  );
+  assert.equal(Number(audit.actor_id), (await ctx.db.get("SELECT id FROM users WHERE email = 'admin@test.local'")).id);
+  assert.equal(Number(audit.target_id), userId);
+});
+
 test('limit orders hold funds, fill on price move, and cancel cleanly', async () => {
   const api = client();
   await api('POST', '/auth/register', { email: 'lim@example.com', name: 'Lim', password: 'password123' });

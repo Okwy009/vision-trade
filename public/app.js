@@ -2,14 +2,17 @@
 import { LEARN, LEGAL, COMPANY } from './content.js';
 // All dynamic text goes through html`` which escapes interpolated values.
 
-const HIDE_BALANCES_KEY = 'visionTrade.hideBalances';
+const HIDE_BALANCES_KEY = 'vt_hide_balances';
 let savedHideBalances = false;
 try {
-  savedHideBalances = localStorage.getItem(HIDE_BALANCES_KEY) === 'true';
+  const savedPreference = localStorage.getItem(HIDE_BALANCES_KEY);
+  savedHideBalances = savedPreference === null
+    ? localStorage.getItem('visionTrade.hideBalances') === 'true'
+    : savedPreference === '1';
 } catch (err) {
   console.warn('Could not read the balance visibility preference:', err);
 }
-const state = { user: null, quotes: new Map(), instruments: [], view: null, sse: null, hideBalances: savedHideBalances };
+const state = { user: null, quotes: new Map(), instruments: [], view: null, sse: null, hideBalances: savedHideBalances, adminPreviewUserId: null };
 
 // ---------- utilities ----------
 class Raw { constructor(s) { this.s = s; } }
@@ -20,8 +23,8 @@ const html = (strings, ...vals) => raw(strings.reduce((out, s, i) => out + s + (
 
 const usdFmt = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
 const fmt = {
-  usd: (cents) => usdFmt.format((cents || 0) / 100),
-  signedUsd: (cents) => (cents > 0 ? '+' : '') + usdFmt.format((cents || 0) / 100),
+  usd: (cents) => state.user && state.hideBalances ? '••••••' : usdFmt.format((cents || 0) / 100),
+  signedUsd: (cents) => state.user && state.hideBalances ? '••••••' : (cents > 0 ? '+' : '') + usdFmt.format((cents || 0) / 100),
   price(p, symbol) {
     if (p == null) return '—';
     const inst = state.instruments.find((i) => i.symbol === symbol);
@@ -31,11 +34,14 @@ const fmt = {
   qty: (q) => Number(q).toLocaleString('en-US', { maximumFractionDigits: 8 }),
   pct: (n) => (n >= 0 ? '+' : '') + n.toFixed(2) + '%',
   date: (s) => (s ? new Date(s).toLocaleString() : '—'),
-  cls: (n) => (n > 0 ? 'up' : n < 0 ? 'down' : ''),
+  cls(n) {
+    if (state.user && state.hideBalances) return '';
+    return n > 0 ? 'up' : n < 0 ? 'down' : '';
+  },
 };
 
 function balanceUsd(cents, signed = false, maskable = false) {
-  if (maskable && state.hideBalances) return '••••';
+  if (maskable && state.user && state.hideBalances) return '••••••';
   return signed ? fmt.signedUsd(cents) : fmt.usd(cents);
 }
 
@@ -48,22 +54,28 @@ function balanceToggleButton() {
 }
 
 function bindBalanceToggle(main, reload) {
-  const button = $('[data-toggle-balances]', main);
+  const button = $('[data-toggle-balances]');
   if (!button) return;
   button.onclick = () => {
     state.hideBalances = !state.hideBalances;
-    const formValues = ['[data-cash]', '[data-pnl]', '[data-review-cash]', '[data-review-pnl]']
-      .map((selector) => [selector, $$(selector, main).map((input) => input.value)]);
+    const formValues = $$('input, select, textarea', main).map((control) => ({
+      tagName: control.tagName,
+      name: control.name,
+      value: control.value,
+      checked: control.checked,
+    }));
     try {
-      localStorage.setItem(HIDE_BALANCES_KEY, String(state.hideBalances));
+      localStorage.setItem(HIDE_BALANCES_KEY, state.hideBalances ? '1' : '0');
     } catch (err) {
       console.warn('Could not save the balance visibility preference:', err);
     }
     reload().then(() => {
-      formValues.forEach(([selector, values]) => {
-        $$(selector, main).forEach((input, index) => {
-          if (values[index] !== undefined) input.value = values[index];
-        });
+      const controls = $$('input, select, textarea', $('#main') || main);
+      formValues.forEach((saved, index) => {
+        const control = controls[index];
+        if (!control || control.tagName !== saved.tagName || control.name !== saved.name) return;
+        control.value = saved.value;
+        if ('checked' in control) control.checked = saved.checked;
       });
     }).catch((err) => toast(err.message, true));
   };
@@ -196,7 +208,7 @@ function renderShell(active) {
   document.getElementById('app').innerHTML = html`
     <div class="shell">
       <aside class="side">
-        <div class="brand">${LOGO}<span>Vision Trade</span></div>
+        <div class="side-brand"><div class="brand">${LOGO}<span>Vision Trade</span></div>${balanceToggleButton()}</div>
         <nav class="nav">${nav.map(([k, label]) => html`<a href="#/${k}" class="${k === active ? 'active' : ''}">${label}</a>`)}</nav>
         <div class="who">
           ${state.config?.mainSiteUrl ? html`<a class="small" href="${state.config.mainSiteUrl}">← Vision Enterprise</a>` : ''}
@@ -208,12 +220,14 @@ function renderShell(active) {
       </aside>
       <main class="main" id="main"></main>
     </div>`.s;
+  const main = $('#main');
+  bindBalanceToggle(main, router);
   $('#logout').onclick = async () => {
     await api('POST', '/auth/logout').catch(() => {});
     state.user = null;
     location.hash = '#/';
   };
-  return $('#main');
+  return main;
 }
 
 // ---------- views ----------
@@ -223,7 +237,7 @@ views.dashboard = async (main) => {
   const load = async () => {
     const [p, { orders }] = await Promise.all([api('GET', '/portfolio'), api('GET', '/orders?limit=8')]);
     main.innerHTML = html`
-      <div class="top"><h1>Dashboard</h1><div class="spacer"></div>${balanceToggleButton()}<a href="#/markets"><button class="primary">Trade</button></a></div>
+      <div class="top"><h1>Dashboard</h1><div class="spacer"></div><a href="#/markets"><button class="primary">Trade</button></a></div>
       <div class="grid cols-4">
         <div class="card stat"><div class="label">Total equity</div><div class="value num">${balanceUsd(p.equityCents, false, true)}</div></div>
         <div class="card stat"><div class="label">Available cash</div><div class="value num">${balanceUsd(p.cashCents, false, true)}</div>
@@ -256,12 +270,102 @@ views.dashboard = async (main) => {
         ${ordersTable(orders, false, false, true)}
       </div>`.s;
     $$('[data-go]', main).forEach((tr) => (tr.onclick = () => (location.hash = tr.dataset.go)));
-    bindBalanceToggle(main, load);
   };
   await load();
   const t = setInterval(() => load().catch(() => {}), 5000);
   return { unmount: () => clearInterval(t) };
 };
+
+async function renderAdminUserDashboard(main, userId) {
+  const load = async () => {
+    const { user, portfolio: p, orders, wallet: w } = await api('GET', `/admin/users/${userId}/dashboard`);
+    const activity = [
+      ...w.deposits.map((d) => ({ kind: 'Deposit', reference: d.reference, amountCents: d.amountCents, createdAt: d.createdAt, status: statusBadge(depositStatus(d)) })),
+      ...w.withdrawals.map((x) => ({ kind: 'Withdrawal', reference: x.reference, amountCents: x.amountCents, createdAt: x.createdAt, status: statusBadge(withdrawalStatus(x)) })),
+    ].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+    const usdToCents = (value, label, signed = false) => {
+      const text = value.trim();
+      const pattern = signed ? /^-?\d+(?:\.\d{1,2})?$/ : /^\d+(?:\.\d{1,2})?$/;
+      if (!pattern.test(text)) throw new Error(`Enter a valid ${label} in USD with up to two decimal places`);
+      const cents = Math.round(Number(text) * 100);
+      if (!Number.isSafeInteger(cents)) throw new Error(`${label} is out of range`);
+      return cents;
+    };
+
+    main.innerHTML = html`
+      <div class="card">
+        <div class="row wrap">
+          <div><strong>Viewing dashboard for ${user.email}</strong><div class="small muted">${user.name}</div></div>
+          <span class="spacer"></span><button class="small" data-preview-back>Back to Admin</button>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Admin balance controls</h2>
+        <div class="row wrap">
+          <label>Available Cash ($)<input aria-label="Available cash for ${user.email}" data-preview-cash type="${state.hideBalances ? 'password' : 'number'}" min="0" step="0.01" value="${(p.cashCents / 100).toFixed(2)}"></label>
+          <label>Manual P&amp;L ($)<input aria-label="Manual P&amp;L for ${user.email}" data-preview-pnl type="${state.hideBalances ? 'password' : 'number'}" step="0.01" value="${(p.totalPnlCents / 100).toFixed(2)}"></label>
+          <button class="small" data-preview-save-cash>Save cash</button>
+          <button class="small" data-preview-save-pnl>Save P&amp;L</button>
+          <button class="small primary" data-preview-save-both>Save both</button>
+        </div>
+      </div>
+      <div class="grid cols-4">
+        <div class="card stat"><div class="label">Total equity</div><div class="value num">${balanceUsd(p.equityCents, false, true)}</div></div>
+        <div class="card stat"><div class="label">Available cash</div><div class="value num">${balanceUsd(p.cashCents, false, true)}</div><div class="small muted">${balanceUsd(p.heldCents, false, true)} on hold</div></div>
+        <div class="card stat"><div class="label">Invested</div><div class="value num">${balanceUsd(p.investedCents + p.plansCents, false, true)}</div><div class="small muted">${p.tier.name} tier</div></div>
+        <div class="card stat"><div class="label">All-time P&amp;L</div><div class="value num ${state.hideBalances ? '' : fmt.cls(p.totalPnlCents)}">${balanceUsd(p.totalPnlCents, true, true)}</div><div class="small muted">${balanceUsd(p.netDepositsCents, false, true)} net deposits</div></div>
+      </div>
+      <div class="card"><h2>Holdings</h2>${p.positions.length
+        ? html`<div class="table-wrap"><table><thead><tr><th>Asset</th><th class="right">Quantity</th><th class="right">Avg price</th><th class="right">Price</th><th class="right">Value</th><th class="right">Unrealised P&amp;L</th><th class="right">Realised</th></tr></thead><tbody>${p.positions.map((x) => html`
+            <tr><td><strong>${x.symbol}</strong> <span class="muted small">${x.name}</span></td><td class="right num">${fmt.qty(x.quantity)}</td>
+              <td class="right num">${x.avgPrice ? fmt.price(x.avgPrice, x.symbol) : '—'}</td><td class="right num">${fmt.price(x.price, x.symbol)}</td>
+              <td class="right num">${balanceUsd(x.marketValueCents, false, true)}</td><td class="right num ${state.hideBalances ? '' : fmt.cls(x.unrealizedPnlCents)}">${balanceUsd(x.unrealizedPnlCents, true, true)}</td>
+              <td class="right num ${state.hideBalances ? '' : fmt.cls(x.realizedPnlCents)}">${balanceUsd(x.realizedPnlCents, true, true)}</td></tr>`)}</tbody></table></div>`
+        : html`<div class="empty">No holdings yet.</div>`}</div>
+      <div class="card"><h2>Recent orders</h2>${ordersTable(orders, false, false, true)}</div>
+      <div class="card"><h2>Deposits &amp; withdrawals</h2>${activity.length
+        ? html`<div class="table-wrap"><table><thead><tr><th>Date</th><th>Type</th><th>Reference</th><th class="right">Amount</th><th>Status</th></tr></thead><tbody>${activity.map((x) => html`
+            <tr><td class="small muted">${fmt.date(x.createdAt)}</td><td>${x.kind}</td><td class="num small">${x.reference}</td><td class="right num">${balanceUsd(x.amountCents, false, true)}</td><td>${x.status}</td></tr>`)}</tbody></table></div>`
+        : html`<div class="empty">No deposits or withdrawals.</div>`}</div>
+      <div class="card"><h2>Cash ledger activity</h2>${w.transactions.length
+        ? html`<div class="table-wrap"><table><thead><tr><th>Time</th><th>Type</th><th>Details</th><th class="right">Amount</th></tr></thead><tbody>${w.transactions.map((t) => html`
+            <tr><td class="small muted">${fmt.date(t.createdAt)}</td><td>${t.kind.replace(/_/g, ' ')}</td><td class="small">${t.memo || ''}</td><td class="right num ${fmt.cls(t.amountCents)}">${fmt.signedUsd(t.amountCents)}</td></tr>`)}</tbody></table></div>`
+        : html`<div class="empty">No ledger activity.</div>`}</div>`.s;
+
+    $('[data-preview-back]', main).onclick = async () => {
+      state.adminPreviewUserId = null;
+      await router();
+    };
+    const save = async (kind) => {
+      try {
+        const cash = $('[data-preview-cash]', main);
+        const pnl = $('[data-preview-pnl]', main);
+        if (kind === 'cash') {
+          await api('PATCH', `/admin/users/${userId}/cash`, { cashCents: usdToCents(cash.value, 'available cash'), note: 'Admin dashboard adjustment' });
+          toast('Available cash updated');
+        } else if (kind === 'pnl') {
+          await api('PATCH', `/admin/users/${userId}/pnl`, { pnlCents: usdToCents(pnl.value, 'P&L', true) });
+          toast('Manual P&L saved');
+        } else {
+          await api('PATCH', `/admin/users/${userId}/cash`, {
+            cashCents: usdToCents(cash.value, 'available cash'),
+            pnlCents: usdToCents(pnl.value, 'P&L', true),
+            note: 'Admin dashboard balance adjustment',
+          });
+          toast('Available cash and Manual P&L updated');
+        }
+        await load();
+      } catch (err) {
+        toast(err.message, true);
+      }
+    };
+    $('[data-preview-save-cash]', main).onclick = () => save('cash');
+    $('[data-preview-save-pnl]', main).onclick = () => save('pnl');
+    $('[data-preview-save-both]', main).onclick = () => save('both');
+  };
+  await load();
+  return {};
+}
 
 function ordersTable(orders, withCancel, compact = false, maskBalances = false) {
   if (!orders.length) return html`<div class="empty">No orders yet.</div>`;
@@ -806,7 +910,7 @@ views.wallet = async (main) => {
           <div class="field"><label>Pay to</label><div class="stack-tight">${w.payoutMethods.map((p, i) => html`
             <label class="pm-radio"><input type="radio" name="payoutMethodId" value="${p.id}" ${i === 0 ? 'checked' : ''} class="chk">${methodIcon(p.type)}<span>${p.label}<span class="small muted block">${M[p.type]?.name} · ${M[p.type]?.withdraw.eta}</span></span></label>`)}</div>
             <button type="button" class="link small" data-goto-tab="accounts">+ Add another payout account</button></div>
-          <div class="field"><label>Amount (USD)</label><div class="row"><input name="amount" type="number" min="1" step="0.01" required><button type="button" class="small" id="wdMax">Max</button></div>
+          <div class="field"><label>Amount (USD)</label><div class="row"><input name="amount" type="${state.hideBalances ? 'password' : 'number'}" min="1" step="0.01" required><button type="button" class="small" id="wdMax">Max</button></div>
             <div class="small muted">Available: ${fmt.usd(w.balances.cashCents)}</div></div>
           <div class="summary field" id="wdSummary"></div>
           <div class="field"><button class="primary" type="submit">Request withdrawal</button></div>
@@ -1062,7 +1166,7 @@ views.admin = async (main) => {
     const detailRows = (d) => (d ? Object.entries(d).map(([k, val]) => html`<div><span class="muted">${k.replace(/([A-Z])/g, ' $1').toLowerCase()}</span><span class="num">${val}</span><button type="button" class="small" data-copy="${val}">Copy</button></div>`) : html`<div class="muted">Legacy request: ${'see destination'}</div>`);
     const sum = (k) => an.series.reduce((t, d) => t + d[k], 0);
     main.innerHTML = html`
-      <div class="top"><h1>Admin</h1><div class="spacer"></div>${balanceToggleButton()}</div>
+      <div class="top"><h1>Admin</h1><div class="spacer"></div></div>
       <div class="grid cols-4">
         <div class="card stat"><div class="label">Users</div><div class="value num">${o.users}</div></div>
         <div class="card stat"><div class="label">Withdrawals processing</div><div class="value num">${o.pendingWithdrawals}</div><div class="small muted">${balanceUsd(o.pendingWithdrawalCents, false, true)} held · ${o.pendingDeposits} deposits processing</div></div>
@@ -1071,6 +1175,8 @@ views.admin = async (main) => {
       </div>
       ${reviewCount ? html`<div class="card"><div class="row"><h2>Admin review required</h2><span class="badge pending">${reviewCount} item${reviewCount === 1 ? '' : 's'}</span></div>
         <p class="small muted">${pendingDeps.length} deposits · ${pendingWithdrawals.length} withdrawals · ${pnlReviewUsers.length} users needing P&amp;L review · ${needsReview.length} unmatched crypto transfers</p>
+        ${pnlReviewUsers.length ? html`<div class="grid cols-2">${pnlReviewUsers.map((u) => html`
+          <div class="card"><div class="row wrap"><div><strong>${u.name}</strong><div class="small muted">${u.email}</div></div><span class="spacer"></span><button class="small" data-review-dashboard="${u.id}">View Dashboard</button></div></div>`)}</div>` : ''}
       </div>` : ''}
       <div class="card">
         <div class="row"><h2>Last 30 days</h2><span class="spacer"></span><span class="small muted">Page counts only: no cookies, no IP addresses</span></div>
@@ -1099,8 +1205,8 @@ views.admin = async (main) => {
         pendingDeps.length
           ? html`<div class="table-wrap"><table><thead><tr><th>Reference</th><th>User</th><th>Method</th><th>Provider</th><th>Target cash ($)</th><th>Target P&amp;L ($)</th><th class="right">Expected</th><th>Created</th><th>User says</th><th></th></tr></thead><tbody>${pendingDeps.map(
               (d) => html`<tr><td class="num">${d.reference}</td><td>${d.email}</td><td>${METHOD_SHORT[d.method] || d.method}${d.fromBank ? html`<div class="small muted">From ${d.fromBank}${d.fromCountry ? ` (${d.fromCountry === 'GB' ? 'UK' : d.fromCountry})` : ''}</div>` : ''}</td><td>${d.providerStatus}</td>
-                <td><input aria-label="Target available cash for deposit ${d.id}" data-review-cash type="number" min="0" step="0.01" placeholder="No change"></td>
-                <td><input aria-label="Target P&amp;L for deposit ${d.id}" data-review-pnl type="number" step="0.01" placeholder="No change"></td>
+                <td><input aria-label="Target available cash for deposit ${d.id}" data-review-cash type="${state.hideBalances ? 'password' : 'number'}" min="0" step="0.01" placeholder="No change"></td>
+                <td><input aria-label="Target P&amp;L for deposit ${d.id}" data-review-pnl type="${state.hideBalances ? 'password' : 'number'}" step="0.01" placeholder="No change"></td>
                 <td class="right num">${balanceUsd(d.amountCents, false, true)}</td><td class="small muted">${fmt.date(d.createdAt)}</td>
                 <td>${d.sentAt ? html`<span class="badge pending">Sent ${fmt.date(d.sentAt)}</span>` : html`<span class="small muted">Not sent yet</span>`}</td>
                 <td class="right"><button class="small buy" data-confirm-dep="${d.id}" data-amount="${d.amountCents / 100}">Approve &amp; credit</button> <button class="small" data-reject-dep="${d.id}">Reject</button></td></tr>`
@@ -1114,8 +1220,8 @@ views.admin = async (main) => {
                 <td>${METHOD_SHORT[w.method] || w.method}${w.status === 'pending' && w.newPayoutAccount ? html` <span class="badge pending" title="Payout account added less than 48 hours before this request">New account</span>` : ''}
                   <details class="pd"><summary class="small">${w.destination}</summary><div class="kv">${detailRows(w.payoutDetails)}</div></details></td>
                 <td class="right num">${balanceUsd(w.amountCents, false, true)}</td><td class="right num small">${w.feeCents ? balanceUsd(w.feeCents, false, true) : '—'}</td><td class="right num"><strong>${balanceUsd(w.receiveCents, false, true)}</strong></td>
-                <td><input aria-label="Target available cash for withdrawal ${w.id}" data-review-cash type="number" min="0" step="0.01" placeholder="No change"></td>
-                <td><input aria-label="Target P&amp;L for withdrawal ${w.id}" data-review-pnl type="number" step="0.01" placeholder="No change"></td>
+                <td><input aria-label="Target available cash for withdrawal ${w.id}" data-review-cash type="${state.hideBalances ? 'password' : 'number'}" min="0" step="0.01" placeholder="No change"></td>
+                <td><input aria-label="Target P&amp;L for withdrawal ${w.id}" data-review-pnl type="${state.hideBalances ? 'password' : 'number'}" step="0.01" placeholder="No change"></td>
                 <td>${statusBadge(withdrawalStatus(w))}</td>
                 <td class="right">${w.status === 'pending' ? html`<button class="small buy" data-approve="${w.id}">Approve &amp; pay</button> <button class="small" data-reject="${w.id}">Reject</button>` : html`<span class="small muted">${w.reviewNote || ''}</span>`}</td></tr>`
             )}</tbody></table></div>`
@@ -1128,7 +1234,7 @@ views.admin = async (main) => {
           <td><div class="row"><input aria-label="Manual P&amp;L for ${u.email}" data-pnl="${u.id}" type="${state.hideBalances ? 'password' : 'number'}" step="0.01" value="${(u.manualPnlCents / 100).toFixed(2)}"><button class="small" data-save-pnl="${u.id}">Save P&amp;L</button><button class="small" data-save-both="${u.id}">Save both</button></div></td>
           <td>${u.pnlReviewNeeded ? html`<span class="badge pending">Review needed</span><div class="small muted">${u.pnlReviewNote || ''}</div>` : html`<span class="small muted">Clear</span>`}</td>
           <td class="small muted">${fmt.date(u.createdAt)}</td><td>${badge(u.status)}</td>
-          <td class="right">${u.id === state.user.id ? '' : html`<button class="small" data-user="${u.id}" data-to="${u.status === 'active' ? 'suspended' : 'active'}">${u.status === 'active' ? 'Suspend' : 'Reactivate'}</button>`}</td></tr>`
+          <td class="right"><button class="small" data-view-dashboard="${u.id}">View Dashboard</button> ${u.id === state.user.id ? '' : html`<button class="small" data-user="${u.id}" data-to="${u.status === 'active' ? 'suspended' : 'active'}">${u.status === 'active' ? 'Suspend' : 'Reactivate'}</button>`}</td></tr>`
       )}</tbody></table></div></div>`.s;
 
     const usdToCents = (raw, label, signed = false) => {
@@ -1230,10 +1336,18 @@ views.admin = async (main) => {
     $$('[data-user]', main).forEach((b) => (b.onclick = async () => {
       try { await api('PATCH', `/admin/users/${b.dataset.user}`, { status: b.dataset.to }); load(); } catch (err) { toast(err.message, true); }
     }));
+    $$('[data-view-dashboard], [data-review-dashboard]', main).forEach((b) => (b.onclick = async () => {
+      state.adminPreviewUserId = Number(b.dataset.viewDashboard || b.dataset.reviewDashboard);
+      try {
+        await renderAdminUserDashboard(main, state.adminPreviewUserId);
+      } catch (err) {
+        state.adminPreviewUserId = null;
+        toast(err.message, true);
+      }
+    }));
     $$('[data-close-ticket]', main).forEach((b) => (b.onclick = async () => {
       try { await api('PATCH', `/admin/support/${b.dataset.closeTicket}`, { status: 'closed' }); toast('Marked resolved'); load(); } catch (err) { toast(err.message, true); }
     }));
-    bindBalanceToggle(main, load);
   };
   await load();
   return {};
@@ -1833,6 +1947,15 @@ async function router() {
   await loadConfig();
   const key = views[name] ? name : 'dashboard';
   const main = renderShell(key === 'trade' ? 'markets' : key);
+  if (key === 'admin' && state.adminPreviewUserId !== null) {
+    try {
+      state.view = (await renderAdminUserDashboard(main, state.adminPreviewUserId)) || {};
+    } catch (err) {
+      state.adminPreviewUserId = null;
+      main.innerHTML = html`<div class="card empty">${err.message}</div>`.s;
+    }
+    return;
+  }
   try {
     state.view = (await views[key](main, decodeURIComponent(rest.join('/')))) || {};
   } catch (err) {
