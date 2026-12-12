@@ -184,7 +184,7 @@ async function renderAuth(mode) {
       const { user } = await api('POST', isLogin ? '/auth/login' : '/auth/register', Object.fromEntries(new FormData(form)));
       state.user = user;
       location.hash = isLogin ? '#/dashboard' : '#/wallet';
-      if (!isLogin) toast('Welcome! Add demo funds to start trading.');
+      if (!isLogin) toast('Welcome! Add funds to start trading.');
     } catch (err) {
       $('#authErr').textContent = err.message;
     }
@@ -261,7 +261,7 @@ views.dashboard = async (main) => {
                   <td class="right num">${balanceUsd(x.marketValueCents, false, true)}</td>
                   <td class="right num ${state.hideBalances ? '' : fmt.cls(x.unrealizedPnlCents)}">${balanceUsd(x.unrealizedPnlCents, true, true)}</td>
                   <td class="right num ${state.hideBalances ? '' : fmt.cls(x.realizedPnlCents)}">${balanceUsd(x.realizedPnlCents, true, true)}</td></tr>`)
-              : html`<tr><td colspan="7" class="empty">No holdings yet. ${p.cashCents || state.hideBalances ? html`<a href="#/markets">Browse markets</a>` : html`<a href="#/wallet">Deposit demo funds</a> to get started.`}</td></tr>`
+              : html`<tr><td colspan="7" class="empty">No holdings yet. ${p.cashCents || state.hideBalances ? html`<a href="#/markets">Browse markets</a>` : html`<a href="#/wallet">Add funds</a> to get started.`}</td></tr>`
           }</tbody>
         </table></div>
       </div>
@@ -716,7 +716,7 @@ function instructionsBlock(d, methodName) {
     ${d.fromBank ? html`<div class="small muted">Sending from ${d.fromBank} (${COUNTRY_SHORT[d.fromCountry] || d.fromCountry})</div>` : ''}
     <p class="small muted">${d.sentAt ? 'Thanks. We are checking for your payment and will credit your account as soon as it is confirmed.' : 'Send exactly this amount using the details below. Always include the reference so we can match your payment.'}</p>
     <div class="kv">${d.instructions.map(([k, val]) => html`<div><span class="muted">${k}</span><span class="num">${val}</span>${k === 'Important' ? '' : html`<button type="button" class="small" data-copy="${val}">Copy</button>`}</div>`)}</div>
-    <p class="small warn-text">Demo mode: these are not real payment details. Do not send real money.</p>
+    <p class="small warn-text">This payment method is unavailable. Do not send money using these payment details.</p>
     <div class="row">${d.sentAt ? '' : html`<button class="primary small" data-sent="${d.id}">I've sent the payment</button>`}<button class="small" data-cancel-dep="${d.id}">Cancel deposit</button></div>
   </div>`;
 }
@@ -819,7 +819,7 @@ function cryptoPanel(w, cfg) {
   const t = cfg.token.symbol;
   const recent = w.cryptoTransfers.slice(0, 8);
   return html`
-    ${cfg.testnet ? html`<div class="card notice"><strong>Test network: ${cfg.chainName}.</strong> Use free test ${t}, which has no real value. Get it from
+    ${cfg.testnet ? html`<div class="card notice"><strong>Test network: ${cfg.chainName}.</strong> Use test ${t}, which has no monetary value. Get it from
       <a href="https://faucet.circle.com" target="_blank" rel="noopener noreferrer">faucet.circle.com</a> (pick ${cfg.chainName}). Your wallet also needs a little free test ETH to pay network fees, from the faucets listed at
       <a href="https://docs.base.org/chain/network-faucets" target="_blank" rel="noopener noreferrer">docs.base.org</a>.</div>` : ''}
     <div class="grid cols-2">
@@ -900,7 +900,7 @@ views.wallet = async (main) => {
           <div class="summary" id="depSummary"></div>
         </div>
         <div class="field"><button class="primary" type="submit">${sel.deposit.mode === 'instant' ? 'Pay with card' : 'Get payment details'}</button></div>
-        ${sel.id === 'card' ? html`<p class="small muted">Demo mode: no card details are taken. With a live provider you would complete payment on its secure page.</p>` : ''}
+        ${sel.id === 'card' ? html`<p class="small muted">Card payments are not currently available. Do not enter or share card details.</p>` : ''}
       </form>`}`;
 
     const withdrawTab = w.payoutMethods.length
@@ -1123,7 +1123,7 @@ views.invest = async (main) => {
         <div class="card"><h2>How it works</h2><div class="small muted stack">
           <div>Each run places a market buy for your chosen amount, including commission.</div>
           <div>Pause or delete a plan at any time; past purchases stay in your portfolio.</div>
-          <div>Investing in volatile assets can lose value. Past simulated performance says nothing about real returns.</div></div></div>
+          <div>Investing in volatile assets carries risk. Past performance does not guarantee future returns.</div></div></div>
       </div>
       <div class="card"><h2>Your plans</h2>${
         plans.length
@@ -1378,7 +1378,7 @@ function siteFooter(cfg) {
         </nav>
       </div>
       <p class="small muted"><strong>Risk warning:</strong> Trading and investing involve risk. The value of investments can go down as well as up, and you may get back less than you put in. Crypto assets are highly volatile. Past performance is not a reliable indicator of future results. Nothing on this site is investment advice. <a href="#/legal/risk">Read the full risk disclosure</a>.</p>
-      <p class="small muted">Vision Trade currently operates in demo mode with simulated prices and funds. Prices shown are for illustration and are not live market data.</p>
+      <p class="small muted">Prices are for information only and may not reflect executable market prices.</p>
       <p class="small muted">© ${new Date().getFullYear()} Vision Enterprise.</p>
     </footer>`;
 }
@@ -1604,7 +1604,7 @@ views.portfolios = async (main) => {
           </div>`)
         : html`<div class="card empty">No investments yet. Pick a portfolio above to start from $${catalog.minInvestCents / 100}.</div>`}
 
-      <p class="small muted">Portfolio values move with market prices and can fall as well as rise. There is no guaranteed return. Investing in a portfolio buys the listed assets at the current price; spreads and your tier's commission apply. Demo mode: prices and funds are simulated.</p>`.s;
+      <p class="small muted">Portfolio values move with market prices and can fall as well as rise. There is no guaranteed return. Investing in a portfolio buys the listed assets at the current price; spreads and your tier's commission apply.</p>`.s;
 
     paintSwatches(main);
     const busy = (b, on) => (b.disabled = on);
@@ -1692,7 +1692,7 @@ async function renderLanding() {
       });
 
   const FAQ = [
-    ['Is real money involved?', 'Not yet. Vision Trade currently runs in demo mode: deposits, prices and trades are simulated so you can learn how everything works without risking anything. We will announce clearly before real-money accounts open.'],
+    ['How are deposits and trades processed?', 'Deposits are credited after review. Orders are processed at the displayed price when available; market prices can change before execution.'],
     ['What can I trade?', `${instruments.length} instruments across crypto, forex, stocks and commodities, all priced in US dollars from one cash balance.`],
     ['How do the investment plans work?', 'Pick a portfolio (Conservative, Balanced, Growth or Aggressive) and invest from $100. Your money buys the assets in that portfolio, so its value rises and falls with their prices. Tiers (Startup, Silver, Gold, Platinum) follow how much you have invested and unlock lower commission and more portfolios. You can withdraw part or all of it back to cash at any time.'],
     ['How much do I need to start?', 'Orders start from $1, and you can buy fractions of a share or coin. Enter a dollar amount and we work out the quantity.'],
@@ -1724,7 +1724,7 @@ async function renderLanding() {
             <a href="#markets"><button class="lp-big">Explore markets</button></a>
           </div>
           <ul class="lp-points">
-            <li>${icon('<path d="M20 6 9 17l-5-5"/>')} Practise with demo funds first</li>
+            <li>${icon('<path d="M20 6 9 17l-5-5"/>')} Fractional orders across multiple markets</li>
             <li>${icon('<path d="M20 6 9 17l-5-5"/>')} Market, limit &amp; recurring orders</li>
             <li>${icon('<path d="M20 6 9 17l-5-5"/>')} Withdrawals reviewed by people</li>
           </ul>
@@ -1789,7 +1789,7 @@ async function renderLanding() {
         <div class="lp-head"><span class="lp-eyebrow">How it works</span><h2>From sign-up to first trade in minutes</h2></div>
         <ol class="lp-steps">
           <li class="card"><span class="lp-step">1</span><h3>Create your account</h3><p class="muted">Sign up with your email. One account works across Vision Enterprise.</p></li>
-          <li class="card"><span class="lp-step">2</span><h3>Add funds</h3><p class="muted">Top up your wallet. In demo mode, funds are simulated and credited instantly.</p></li>
+          <li class="card"><span class="lp-step">2</span><h3>Add funds</h3><p class="muted">Top up your wallet. Deposits are credited once processing and review are complete.</p></li>
           <li class="card"><span class="lp-step">3</span><h3>Place your first trade</h3><p class="muted">Buy by dollar amount or quantity, set a limit price, or schedule recurring buys.</p></li>
         </ol>
       </section>
@@ -1822,7 +1822,6 @@ async function renderLanding() {
           ['Every cent accounted for', 'Balances come from an append-only ledger. Funds for open orders and withdrawals are held separately until settled.'],
           ['Human-reviewed withdrawals', 'Each withdrawal is checked by our team before payout, and every admin action is logged.'],
         ].map(([t, d]) => html`<div class="lp-feature"><div class="lp-icon">${icon('<path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6z"/><path d="m9 12 2 2 4-4"/>')}</div><div><h3>${t}</h3><p class="muted">${d}</p></div></div>`)}</div>
-        <p class="lp-note small">Vision Trade is currently a demonstration platform and does not hold client money. Before real-money trading opens, we will publish our licensing and the regulated partners who hold client funds.</p>
       </section>
 
       <section class="lp-section" id="faq">
@@ -1831,7 +1830,7 @@ async function renderLanding() {
       </section>
 
       <section class="lp-cta card">
-        <div><h2>Start with demo funds today</h2><p class="muted">Open an account, add simulated funds and place your first trade in a few minutes.</p></div>
+        <div><h2>Start trading today</h2><p class="muted">Create an account, fund your wallet, and place your first trade in a few minutes.</p></div>
         <a href="${signUpUrl}"><button class="primary lp-big">Create free account</button></a>
       </section>
 
